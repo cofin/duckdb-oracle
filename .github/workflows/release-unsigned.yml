@@ -295,9 +295,19 @@ jobs:
           name: oracle-${{ matrix.platform }}-${{ matrix.arch }}
           path: deploy/*
 
+  approve-release:
+    name: Approve Release
+    needs: build-matrix
+    runs-on: ubuntu-latest
+    if: startsWith(github.ref, 'refs/tags/') || github.event_name == 'workflow_dispatch'
+    environment: release
+    permissions: {}
+    steps:
+      - run: echo 'Release approved.'
+
   deploy-gh-pages:
     name: Deploy to GitHub Pages
-    needs: [validate-version, build-matrix]
+    needs: [validate-version, approve-release]
     runs-on: ubuntu-latest
     if: startsWith(github.ref, 'refs/tags/') || github.event_name == 'workflow_dispatch'
     steps:
@@ -347,7 +357,7 @@ jobs:
 
   create-release:
     name: Create Release
-    needs: [validate-version, build-matrix]
+    needs: [validate-version, approve-release]
     runs-on: ubuntu-latest
     if: startsWith(github.ref, 'refs/tags/') || github.event_name == 'workflow_dispatch'
     steps:
