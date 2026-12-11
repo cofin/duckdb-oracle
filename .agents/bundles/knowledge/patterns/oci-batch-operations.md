@@ -2,8 +2,8 @@
 type: Pattern
 title: "OCI Batch Operations: Array Fetch & Array Bind"
 description: High-throughput batch data transfer patterns between DuckDB vectors and Oracle OCI using array fetching and bulk array binding.
-scope: pattern
-domain: oracle
+x-scope: pattern
+x-domain: oracle
 status: stable
 tags: [oracle, oci, batch-processing, array-fetch, array-bind]
 generated:
@@ -15,13 +15,13 @@ verified:
     commit: 499ea2c
 sources:
   - id: oracle-scan
-    resource: src/oracle_scan.cpp::OracleQueryFunction
+    resource: repo:src/oracle_scan.cpp::OracleQueryFunction
     title: Array fetch buffer definition, OCIStmtFetch2 batching, and column-major vector population
   - id: oracle-write
-    resource: src/storage/oracle_write.cpp::OracleWriteGlobalState::Sink
+    resource: repo:src/storage/oracle_write.cpp::OracleWriteGlobalState::Sink
     title: Column-wise contiguous array bind buffers and batch OCIStmtExecute
   - id: type-conv
-    resource: src/oracle_type_conversion.cpp::SetOracleOutputValue
+    resource: repo:src/oracle_type_conversion.cpp::SetOracleOutputValue
     title: Zero-copy OracleSlice conversion into DuckDB vectors
 ---
 
@@ -103,7 +103,3 @@ OCIStmtExecute(svchp, stmt, errhp, iters /* current_batch_rows */, 0,
 1. **Contiguous Storage & Stride**: Column buffers are contiguous in memory across all rows in the batch, with string buffers sized to the maximum value length in the batch (validated `<= 65535` bytes, `NumericLimits<ub2>::Maximum()`) and `DATE` columns bound via 7-byte `OCIDate` (`SQLT_ODT`) structs[^oracle-write].
 2. **Indicator Parallelism**: Each column buffer requires an `sb2` indicator array of equal length. For every row `i`, `indicators[i] = 0` when valid and `-1` when `NULL`.
 3. **Execution Iterations (`iters`)**: In `OCIStmtExecute`, pass `iters = current_batch_rows` with `OCI_DEFAULT`. Oracle processes all `N` rows in a single batch round-trip, and `OracleWriteGlobalState` rolls back the active transaction via `OCITransRollback` if any batch execution fails before `Finalize` commits[^oracle-write].
-
-[^oracle-scan]: `src/oracle_scan.cpp::OracleQueryFunction` — Array fetch buffer definition, `OCIStmtFetch2` batching, and column-major vector population.
-[^oracle-write]: `src/storage/oracle_write.cpp::OracleWriteGlobalState::Sink` — Column-wise contiguous array bind buffers and batch `OCIStmtExecute`.
-[^type-conv]: `src/oracle_type_conversion.cpp::SetOracleOutputValue` — Zero-copy `OracleSlice` conversion into DuckDB vectors.

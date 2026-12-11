@@ -2,8 +2,8 @@
 type: Testing
 title: DuckDB Test Harness Architecture & Suites
 description: DuckDB testing framework, sqllogictest syntax, C++ unit test runner, and containerized Oracle integration tests.
-scope: testing
-domain: duckdb
+x-scope: testing
+x-domain: duckdb
 status: stable
 tags: [duckdb, testing, sqllogictest, integration-tests, test-harness]
 generated:
@@ -15,16 +15,16 @@ verified:
     commit: 499ea2c
 sources:
   - id: makefile
-    resource: Makefile
+    resource: repo:Makefile
     title: test-unit and integration Makefile targets
   - id: test-script
-    resource: scripts/test_integration.sh
+    resource: repo:scripts/test_integration.sh
     title: Containerized Oracle Free 23ai integration test runner script
   - id: unit-surface
-    resource: test/unit_tests/test_public_surface.test
+    resource: repo:test/unit_tests/test_public_surface.test
     title: Offline unit test verifying registered functions, settings, and secret types
   - id: init-sql
-    resource: test/integration_tests/init_sql/01_setup.sql
+    resource: repo:test/integration_tests/init_sql/01_setup.sql
     title: Containerized Oracle FREEPDB1 test user and fixture initialization
 ---
 
@@ -138,8 +138,3 @@ Integration testing is orchestrated by `scripts/test_integration.sh`[^test-scrip
 | `./build/release/test/unittest "test/unit_tests/<file>.test"` | None | Focused single-file unit test execution for rapid TDD loops. |
 | `make integration` | Docker / Podman + OCI Basic runtime | Compiles release build, installs Instant Client Basic on Linux, launches containerized Oracle Free 23ai, and runs all 22 integration test files[^makefile][^test-script]. |
 | `SKIP_BUILD=1 make integration` | Docker / Podman + OCI Basic runtime | Runs integration tests reusing an existing release binary[^test-script]. |
-
-[^makefile]: `Makefile` — `test-unit` and `integration` Makefile targets.
-[^test-script]: `scripts/test_integration.sh` — Containerized Oracle Free 23ai integration test runner script.
-[^unit-surface]: `test/unit_tests/test_public_surface.test` — Offline unit test verifying registered functions, settings, and secret types.
-[^init-sql]: `test/integration_tests/init_sql/01_setup.sql` — Containerized Oracle `FREEPDB1` test user and fixture initialization.

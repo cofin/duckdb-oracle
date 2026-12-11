@@ -2,8 +2,8 @@
 type: Pattern
 title: "DuckDB Write Pipeline: Sink, Combine & Finalize"
 description: Implementation of DuckDB's PhysicalOperator Sink pattern for high-speed writes into Oracle tables via PhysicalOracleInsert.
-scope: pattern
-domain: duckdb
+x-scope: pattern
+x-domain: duckdb
 status: stable
 tags: [duckdb, write-pipeline, sink-pattern, physical-operator, array-insert]
 generated:
@@ -15,13 +15,13 @@ verified:
     commit: 499ea2c
 sources:
   - id: plan-insert
-    resource: src/storage/oracle_schema_entry.cpp::OracleCatalog::PlanInsert
+    resource: repo:src/storage/oracle_schema_entry.cpp::OracleCatalog::PlanInsert
     title: PhysicalOracleInsert planning with resolved schema and table names
   - id: phys-insert
-    resource: src/storage/oracle_insert.cpp::PhysicalOracleInsert
+    resource: repo:src/storage/oracle_insert.cpp::PhysicalOracleInsert
     title: Sink, Combine, Finalize, and GetDataInternal physical operator methods
   - id: oracle-write
-    resource: src/storage/oracle_write.cpp::OracleWriteGlobalState::Sink
+    resource: repo:src/storage/oracle_write.cpp::OracleWriteGlobalState::Sink
     title: UnifiedVectorFormat transposition, decimal text float binding, OCIDate binding, and rollback safety
 ---
 
@@ -115,7 +115,3 @@ SinkFinalizeType PhysicalOracleInsert::Finalize(Pipeline &pipeline, Event &event
 }
 ```
 If any sink operation throws an exception before `Finalize` completes, `OCITransRollback` is explicitly invoked on the active service context so uncommitted partial batches never leak into pooled connections[^oracle-write].
-
-[^plan-insert]: `src/storage/oracle_schema_entry.cpp::OracleCatalog::PlanInsert` — `PhysicalOracleInsert` planning with resolved schema and table names.
-[^phys-insert]: `src/storage/oracle_insert.cpp::PhysicalOracleInsert` — `Sink`, `Combine`, `Finalize`, and `GetDataInternal` physical operator methods.
-[^oracle-write]: `src/storage/oracle_write.cpp::OracleWriteBatch` — `UnifiedVectorFormat` transposition, `OCIDate` binding, and rollback safety.

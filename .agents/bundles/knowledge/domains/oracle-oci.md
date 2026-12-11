@@ -2,8 +2,8 @@
 type: Domain
 title: Oracle OCI Domain Concepts & Execution Lifecycle
 description: Core OCI concepts, statement execution lifecycle, parameter binding, indicator variables, SQLT external data types, and error handling.
-scope: domain
-domain: oracle
+x-scope: domain
+x-domain: oracle
 status: stable
 tags: [oracle, oci, sqlt-types, indicators, statement-lifecycle]
 generated:
@@ -15,16 +15,16 @@ verified:
     commit: 499ea2c
 sources:
   - id: oci-api
-    resource: src/include/oracle_oci_api.hpp
+    resource: repo:src/include/oracle_oci_api.hpp
     title: In-tree OCI C ABI type, constant, and function declarations
   - id: oci-utils
-    resource: src/include/oracle_utils.hpp::CheckOCIError
+    resource: repo:src/include/oracle_utils.hpp::CheckOCIError
     title: OCI error diagnostic extraction and IOException translation
   - id: type-reg
-    resource: src/oracle_type_registry.cpp::OracleTypeRegistry::ResolveMetadata
+    resource: repo:src/oracle_type_registry.cpp::OracleTypeRegistry::ResolveMetadata
     title: Oracle SQLT and catalog type mapping to DuckDB LogicalType
   - id: type-conv
-    resource: src/oracle_type_conversion.cpp::SetOracleOutputValue
+    resource: repo:src/oracle_type_conversion.cpp::SetOracleOutputValue
     title: OCI buffer to DuckDB Vector conversion and truncation checks
 ---
 
@@ -149,8 +149,3 @@ inline void CheckOCIError(sword status, OCIError *errhp, const std::string &msg)
     throw IOException("%s: %s (Error code: %d)", msg, std::string(reinterpret_cast<char *>(errbuf)), errcode);
 }
 ```
-
-[^oci-api]: `src/include/oracle_oci_api.hpp` — In-tree OCI C ABI type, constant, and function declarations.
-[^oci-utils]: `src/include/oracle_utils.hpp::CheckOCIError` — OCI error diagnostic extraction and `IOException` translation.
-[^type-reg]: `src/oracle_type_registry.cpp::OracleTypeRegistry::ResolveMetadata` — Oracle `SQLT` and catalog type mapping to DuckDB `LogicalType`.
-[^type-conv]: `src/oracle_type_conversion.cpp::SetOracleOutputValue` — OCI buffer to DuckDB `Vector` conversion and truncation checks.

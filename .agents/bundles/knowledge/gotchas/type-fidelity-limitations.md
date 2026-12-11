@@ -2,8 +2,8 @@
 type: Gotcha
 title: Type Fidelity Limitations and Verified Behavior
 description: Known precision boundaries, pushdown asymmetries, temporal truncation limits, and verified Oracle behavior across NUMBER and zoned timestamps.
-scope: gotcha
-domain: oracle
+x-scope: gotcha
+x-domain: oracle
 status: stable
 tags: [oracle, gotchas, limitations, numeric, timestamps]
 generated:
@@ -15,13 +15,13 @@ verified:
     commit: ceeb56a
 sources:
   - id: num-reg
-    resource: src/oracle_type_registry.cpp::NumberLogicalType
+    resource: repo:src/oracle_type_registry.cpp::NumberLogicalType
     title: Pushdown flag and precision cutoff for NUMBER columns
   - id: write-sink
-    resource: src/storage/oracle_write.cpp::OracleWriteGlobalState::Sink
+    resource: repo:src/storage/oracle_write.cpp::OracleWriteGlobalState::Sink
     title: DOUBLE magnitude overflow and float formatting behavior
   - id: type-conv
-    resource: src/oracle_type_conversion.cpp::ParseTimestamp
+    resource: repo:src/oracle_type_conversion.cpp::ParseTimestamp
     title: Microsecond timestamp truncation
 ---
 
@@ -46,7 +46,3 @@ sources:
 
 - **`TIMESTAMP(7..9)` Microsecond Truncation**: DuckDB `TIMESTAMP` stores microseconds; Oracle fractional seconds past 6 digits truncate on read and bind as 6-digit fractional seconds on write[^type-conv].
 - **UTC Session Normalization for `TIMESTAMP WITH [LOCAL] TIME ZONE`**: `OracleConnectionManager::CreateConnection` sets `TIME_ZONE = '+00:00'` and `NLS_TIMESTAMP_TZ_FORMAT = 'YYYY-MM-DD HH24:MI:SS.FFTZH:TZM'` (without a space before `TZH:TZM`) so non-UTC `TIMESTAMP WITH TIME ZONE` offsets convert cleanly into UTC `LogicalType::TIMESTAMP` without ICU and round-trips preserve exact UTC instants (`SYS_EXTRACT_UTC`) even under non-UTC client `TZ`. Because session `TIME_ZONE` is pinned to `'+00:00'`, Oracle SQL expressions using `CURRENT_DATE`, `CURRENT_TIMESTAMP`, or `LOCALTIMESTAMP` execute in UTC (`+00:00`), and source timezone offsets are normalized to UTC rather than retained separately.
-
-[^num-reg]: `src/oracle_type_registry.cpp::NumberLogicalType` — `pushdown_eligible` and 38-digit `DECIMAL` boundaries.
-[^write-sink]: `src/storage/oracle_write.cpp::OracleWriteGlobalState::Sink` — `SQLT_CHR` float formatting and batch error propagation.
-[^type-conv]: `src/oracle_type_conversion.cpp::ParseTimestamp` — Microsecond timestamp parsing.

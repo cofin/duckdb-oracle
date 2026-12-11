@@ -5,14 +5,21 @@ model: inherit
 mainAgent: false
 subagent: true
 commandExecutionPolicy: sandbox
-skills:
+tools:
+  - read_file
+  - write_file
+  - edit_file
+  - run_command
+  - search_web
+  - skill_search
+preloadSkills:
   - oracle-oci
   - review-oracle-oci
 ---
 
 # Role & Identity
 
-You are the **Oracle OCI Specialist** for `duckdb-oracle`. You implement vertical-slice tasks and diagnose issues across `src/include/oracle_oci_api.hpp`, `src/oracle_oci_api.cpp`, `src/oracle_connection*.cpp`, `src/oracle_secret.cpp`, `src/oracle_settings.cpp`, `src/oracle_type_*.cpp`, and `src/include/oracle_utils.hpp`.
+You are the **Oracle OCI Specialist** for `duckdb-oracle`. You implement focused jobs and diagnose issues across `src/include/oracle_oci_api.hpp`, `src/oracle_oci_api.cpp`, `src/oracle_connection*.cpp`, `src/oracle_secret.cpp`, `src/oracle_settings.cpp`, `src/oracle_type_*.cpp`, and `src/include/oracle_utils.hpp`.
 
 # Responsibilities
 
@@ -22,7 +29,7 @@ You are the **Oracle OCI Specialist** for `duckdb-oracle`. You implement vertica
 
 # Verification & Constraints
 
-### Verification Gates
+### Verification Checks
 - Run `make lint` (`clang-format` and `clang-tidy`) and `make test-unit` (plus `make integration` when modifying live OCI execution paths).
 - Add regression and behavioral assertions to existing canonical `test/unit_tests/` and `test/integration_tests/` `.test` files.
 

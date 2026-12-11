@@ -1,22 +1,22 @@
 ---
 type: Guide
 title: Project Workflow
-description: Canonical build, lint, typecheck, test, and Flow execution rules for duckdb-oracle.
+description: Canonical build, lint, test, and OKF v0.3 verification workflow for duckdb-oracle.
 status: stable
-tags: [flow, workflow, commands, verification, continuity]
+tags: [okf, workflow, commands, verification, continuity]
 generated:
-  by: flow/0.27.0
-  at: 2026-11-07T17:36:00Z
+  by: agent:bb-learn
+  at: 2026-12-11T00:36:00Z
 verified:
   - by: agent:bb-learn
-    at: 2026-11-15T18:18:00Z
-    commit: 499ea2c
+    at: 2026-12-11T00:36:00Z
+    commit: 91fca40
 sources:
   - id: makefile
-    resource: Makefile
+    resource: repo:Makefile
     title: Canonical build, lint, unit test, integration test, and version targets
   - id: test-integration
-    resource: scripts/test_integration.sh
+    resource: repo:scripts/test_integration.sh
     title: Containerized Oracle Free 23ai integration test runner
 ---
 
@@ -28,12 +28,13 @@ sources:
   - Setup OCI runtime (integration tests only): `make configure_oci`
   - Focused unit tests (zero OCI SDK required): `make test-unit`
   - Single sqllogictest file: `./build/release/test/unittest "test/unit_tests/test_public_surface.test"`
-  - Full integration tests (containerized Oracle): `make integration`
+  - Full integration tests (containerized Oracle, configured in `slow_check_targets`): `make integration`
   - Lint & formatting (`clang-format` + `clang-tidy`): `make lint`
   - Build: `make release` / `make debug`
   - Versioning: `make bump-version bump=patch`
+  - Bundle validation: `bb validate --okf --strict --workspace . --json`
 - Every task worksheet declares one `verification_strategy` (`behavior_tdd`, `regression_tdd`, `characterization`, `static_validation`, `documentation_validation`, `integration_acceptance`).
-- Test through confirmed public seams (`ATTACH`, `oracle_scan`, `oracle_query`, `oracle_execute`, `CREATE SECRET`) in canonical `test/unit_tests/` and `test/integration_tests/` files; never mock the System Under Test or write tautological assertions.
+- Test through confirmed public seams (`ATTACH`, `oracle_scan`, `oracle_query`, `oracle_execute`, `CREATE SECRET`) in canonical `test/unit_tests/` and `test/integration_tests/` files; never mock the system under test or write tautological assertions.
 - Project-local domain and review skills live under `.agents/skills/` and paired subagents under `.agents/agents/`.
 - Commits are signed (`commit.gpgsign = true`) using Conventional Commits (`<type>(<scope>): <summary>`), with one atomic functional commit per task. Never create or mutate Git tags, and never push or open PRs without explicit user instruction.
 <!-- truth: end -->
@@ -71,13 +72,12 @@ make clean-all && rm -rf build/tidy
 make bump-version bump=patch
 ```
 
-## Direct Markdown Continuity & Chaptered Execution Loop
+## Direct Markdown Continuity & Execution Loop
 
 1. Resolve `.agents/setup-state.json` (default `.agents/bundles/`), read `index.md`, and inspect active `specs/<flow_id>/spec.md`, `chapters/index.md`, `chapters/<ch_id>/spec.md`, and `tasks/<id>-<slug>.md`.
-2. Run preflight (`dependencies_closed`, `chapter_ready`, `worksheet_complete`, `verification_strategy_declared`, `plan_identity_matches`, `target_symbols_exist`) before claiming the ready `pending` task.
-3. Execute one vertical-slice worksheet per isolated `@executor` subagent turn (`model: inherit`), verify exit code `0` on `make test-unit` and `make lint`[^makefile] (plus `make integration` when touching live OCI paths[^test-integration]), stage only task-owned paths, create one atomic signed commit, and update task frontmatter (`state: completed`, `commit: <sha>`) and `spec.md` (`- [x] [<sha>] ...`).
-4. Stop cleanly after **1 completed chapter** per `/flow:implement` invocation: synchronize `specs/<flow_id>/spec.md`, `chapters/index.md`, `chapters/<ch_id>/spec.md`, `.agents/bundles/knowledge/**`, and `docs/**` in place in present tense, run zero-context chapter review (`/flow:review`), and record `last_reviewed_commit: <head_sha>`.
-5. Run `/flow:learn` at any time to reconcile cross-machine/cross-harness drift, harvest discoveries, resynthesize `.agents/bundles/knowledge/**`, and synchronize `.agents/skills/` and `.agents/agents/`.
+2. Run `bb spec preflight <flow_id>` before claiming ready `pending` jobs.
+3. Execute each focused job cleanly, verify exit code `0` on `make test-unit` and `make lint`[^makefile] (plus `make integration` when touching live OCI paths[^test-integration]), stage only task-owned paths, create an atomic signed commit, and sync progress via `bb sync`.
+4. After completing a chapter or feature, synchronize living Markdown (`spec.md`, `chapters/index.md`, `knowledge/**`, `docs/**`) in present tense, run independent review against `.agents/skills/review-*` and paired reviewer subagents, record `last_reviewed_commit`, and archive finished specs with `bb spec archive <flow_id>`.
 
 ## Verification Strategies
 
@@ -86,9 +86,6 @@ make bump-version bump=patch
 | `behavior_tdd` | New observable behavior | Focused `.test` assertion fails because behavior is absent; minimal implementation makes it green. |
 | `regression_tdd` | Defect correction | Focused reproduction in `test/unit_tests/` or `test/integration_tests/` demonstrates the defect; narrow fix makes it green. |
 | `characterization` | Behavior-preserving refactor/deletion | Green `make test-unit` / `make integration` baseline before and unchanged behavior after. |
-| `static_validation` | Manifest, config, CMake, CI workflow | `make lint` (`clang-format`, `clang-tidy`) and `make release`; isolated representative violation proves gate failure. |
-| `documentation_validation` | Links, examples, OKF chapters, docs | Relative link resolution, `description.yml` parity, and structure verification. |
+| `static_validation` | Manifest, config, CMake, CI workflow | `make lint` (`clang-format`, `clang-tidy`) and `make release`; representative violation proves check failure. |
+| `documentation_validation` | Links, examples, OKF chapters, docs | Relative link resolution, `description.yml` parity, and `bb validate --okf --strict` pass. |
 | `integration_acceptance` | End-to-end Oracle container workflows | Green `make integration` against `gvenzl/oracle-free:23-slim` plus negative error-path assertions[^test-integration]. |
-
-[^makefile]: `Makefile` — Canonical build, lint, unit test, integration test, and version targets.
-[^test-integration]: `scripts/test_integration.sh` — Containerized Oracle Free 23ai integration test runner.

@@ -2,8 +2,8 @@
 type: Decision
 title: "ADR-002: Configurable Unconstrained NUMBER Mapping and Decimal Text Write Binding"
 description: Preserve DOUBLE default for unconstrained NUMBER reads via oracle_number_as while mapping bounded variants to DECIMAL and binding FLOAT/DOUBLE writes via shortest round-trip decimal text.
-scope: decision
-domain: oracle
+x-scope: decision
+x-domain: oracle
 status: stable
 tags: [adr, oracle, numeric, decimal, sqlt-chr, write-pipeline]
 generated:
@@ -15,19 +15,19 @@ verified:
     commit: ceeb56a
 sources:
   - id: num-logical
-    resource: src/oracle_type_registry.cpp::NumberLogicalType
+    resource: repo:src/oracle_type_registry.cpp::NumberLogicalType
     title: Exact NUMBER precision and scale mapping with oracle_number_as fallback
   - id: resolve-write
-    resource: src/oracle_type_registry.cpp::OracleTypeRegistry::ResolveWrite
+    resource: repo:src/oracle_type_registry.cpp::OracleTypeRegistry::ResolveWrite
     title: Write bind type selection (SQLT_CHR vs SQLT_BDOUBLE)
   - id: write-sink
-    resource: src/storage/oracle_write.cpp::OracleWriteGlobalState::Sink
+    resource: repo:src/storage/oracle_write.cpp::OracleWriteGlobalState::Sink
     title: Shortest round-trip decimal text formatting via duckdb_fmt::format
   - id: num-setting
-    resource: src/oracle_settings.cpp::ParseOracleNumberAs
+    resource: repo:src/oracle_settings.cpp::ParseOracleNumberAs
     title: Validation and canonical formatting for oracle_number_as
   - id: attach-order
-    resource: src/storage/oracle_storage_extension.cpp::OracleAttach
+    resource: repo:src/storage/oracle_storage_extension.cpp::OracleAttach
     title: Session setting resolution before explicit ATTACH option application
 ---
 
@@ -63,9 +63,3 @@ In addition, catalog metadata queries (`ALL_TAB_COLUMNS`) and OCI describe attri
 
 - `INSERT INTO oracle_table` with `FLOAT`/`DOUBLE` literals preserves base-10 decimals (`13.8`, `0.1`, `0.15`, `1e20`, `1e-7`) cleanly on Oracle `NUMBER` and `FLOAT` columns.
 - Existing `ATTACH`ed catalogs snapshot `oracle_number_as` into `OracleCatalogState::settings` at `ATTACH` time, consistent with other catalog options.
-
-[^num-logical]: `src/oracle_type_registry.cpp::NumberLogicalType` — Exact `NUMBER` precision/scale mapping and `oracle_number_as` fallback.
-[^resolve-write]: `src/oracle_type_registry.cpp::OracleTypeRegistry::ResolveWrite` — Write bind type selection (`SQLT_CHR` vs `SQLT_BDOUBLE`).
-[^write-sink]: `src/storage/oracle_write.cpp::OracleWriteGlobalState::Sink` — Shortest round-trip decimal text formatting and non-finite checks.
-[^num-setting]: `src/oracle_settings.cpp::ParseOracleNumberAs` — Validation and formatting for `oracle_number_as`.
-[^attach-order]: `src/storage/oracle_storage_extension.cpp::OracleAttach` — Session setting resolution before `ApplyOptions`.

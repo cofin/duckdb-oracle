@@ -2,8 +2,8 @@
 type: Gotcha
 title: Oracle OCI Edge Cases, Compatibility & Pitfalls
 description: Verified edge cases in Oracle Call Interface development, Instant Client quirks, data type precision traps, and timeout behaviors.
-scope: gotcha
-domain: oracle
+x-scope: gotcha
+x-domain: oracle
 status: stable
 tags: [oracle, oci, gotchas, ora-24315, libaio, data-loss]
 generated:
@@ -15,22 +15,22 @@ verified:
     commit: 499ea2c
 sources:
   - id: oci-utils
-    resource: src/include/oracle_utils.hpp::CheckOCIOptionalAttributeORA24315
+    resource: repo:src/include/oracle_utils.hpp::CheckOCIOptionalAttributeORA24315
     title: ORA-24315 timeout attribute compatibility filter on OCI 23.x
   - id: oracle-scan
-    resource: src/oracle_scan.cpp::OracleQueryFunction
+    resource: repo:src/oracle_scan.cpp::OracleQueryFunction
     title: 65535-byte ub2 fetch buffer cap, indicator truncation check, and SetChildCardinality
   - id: type-reg
-    resource: src/oracle_type_registry.cpp::OracleTypeRegistry::ResolveMetadata
+    resource: repo:src/oracle_type_registry.cpp::OracleTypeRegistry::ResolveMetadata
     title: Unconstrained NUMBER mapping to LogicalType::DOUBLE
   - id: type-conv
-    resource: src/oracle_type_conversion.cpp::ParseTimestamp
+    resource: repo:src/oracle_type_conversion.cpp::ParseTimestamp
     title: Timezone offset parsing for TIMESTAMP WITH [LOCAL] TIME ZONE
   - id: oracle-settings
-    resource: src/oracle_settings.cpp::GetOracleSettings
+    resource: repo:src/oracle_settings.cpp::GetOracleSettings
     title: Per-ATTACH attach_overridden_keys preservation vs SettingScope::LOCAL
   - id: oracle-pushdown
-    resource: src/oracle_pushdown.cpp::ConstantToSQL
+    resource: repo:src/oracle_pushdown.cpp::ConstantToSQL
     title: Empty string literal NULL guard in Oracle filter pushdown
 ---
 
@@ -117,10 +117,3 @@ In DuckDB `v2.0.0`, each `VectorBuffer` tracks its own element count (`vector.si
 In `OracleBindInternal` (`src/oracle_scan.cpp`), resolving `state->GetVersionInfo()` opens a short-lived metadata connection when `version_detected` is false.
 - **Pitfall**: Calling `state->GetVersionInfo()` *after* checking out `conn_handle` from `OracleConnectionManager` deadlocks when `oracle_connection_limit = 1`, and resetting `version_detected = false` inside `OracleCatalogState::ClearCaches()` re-triggers that deadlock after `oracle_clear_cache()`.
 - **Resolution (`src/oracle_scan.cpp`, `src/storage/oracle_catalog.cpp`)**: Resolve `state->GetVersionInfo()` before acquiring `conn_handle` in `OracleBindInternal`, and preserve `version_detected` across `ClearCaches()`.
-
-[^oci-utils]: `src/include/oracle_utils.hpp::CheckOCIOptionalAttributeORA24315` — `ORA-24315` timeout attribute compatibility filter on OCI 23.x.
-[^oracle-scan]: `src/oracle_scan.cpp::OracleQueryFunction` — `65535`-byte `ub2` fetch buffer cap, indicator truncation check, and `SetChildCardinality`.
-[^type-reg]: `src/oracle_type_registry.cpp::OracleTypeRegistry::ResolveMetadata` — Unconstrained `NUMBER` mapping to `LogicalType::DOUBLE`.
-[^type-conv]: `src/oracle_type_conversion.cpp::ParseTimestamp` — Timezone offset parsing for `TIMESTAMP WITH [LOCAL] TIME ZONE`.
-[^oracle-settings]: `src/oracle_settings.cpp::GetOracleSettings` — Per-`ATTACH` `attach_overridden_keys` preservation vs `SettingScope::LOCAL`.
-[^oracle-pushdown]: `src/oracle_pushdown.cpp::ConstantToSQL` — Empty string literal `NULL` guard in Oracle filter pushdown.

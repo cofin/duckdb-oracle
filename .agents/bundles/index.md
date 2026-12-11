@@ -1,6 +1,7 @@
 ---
-okf_version: "0.2"
-bundle: duckdb-oracle
+okf_version: "0.3"
+title: duckdb-oracle Knowledge Bundle
+description: Open Knowledge Format (OKF v0.3) bundle for duckdb-oracle.
 ---
 
 # Bundle Index
@@ -40,4 +41,3 @@ bundle: duckdb-oracle
 - [knowledge/standards/development-discipline.md](knowledge/standards/development-discipline.md)
 - [knowledge/standards/project-management.md](knowledge/standards/project-management.md)
 - [knowledge/testing/duckdb-test-harness.md](knowledge/testing/duckdb-test-harness.md)
-- [research/number-and-type-fidelity_20261115.md](research/number-and-type-fidelity_20261115.md)

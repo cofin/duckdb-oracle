@@ -2,8 +2,8 @@
 type: Decision
 title: "ADR-001: In-Tree OCI C ABI Declarations & Lazy Runtime Dynamic Loading"
 description: Replace compile-time Oracle SDK headers and DT_NEEDED libclntsh linkage with in-tree C ABI declarations and lazy dlopen/LoadLibraryA symbol resolution on first connection.
-scope: decision
-domain: oracle
+x-scope: decision
+x-domain: oracle
 status: stable
 tags: [adr, oracle, oci, dlopen, community-extensions, packaging]
 generated:
@@ -15,13 +15,13 @@ verified:
     commit: 36539f3
 sources:
   - id: oci-hdr
-    resource: src/include/oracle_oci_api.hpp
+    resource: repo:src/include/oracle_oci_api.hpp
     title: In-tree OCI C ABI types, constants, and 22 function signatures
   - id: oci-src
-    resource: src/oracle_oci_api.cpp::OCIInitClient
+    resource: repo:src/oracle_oci_api.cpp::OCIInitClient
     title: Thread-safe lazy dlopen/LoadLibraryA OCI symbol loader
   - id: cmake-lists
-    resource: CMakeLists.txt
+    resource: repo:CMakeLists.txt
     title: CMake build linking only against CMAKE_DL_LIBS
 ---
 
@@ -57,7 +57,3 @@ Any build-time requirement on `<oci.h>` or load-time dynamic linker dependency (
 - `make release`, `make debug`, `make lint`, `make test-unit`, and `INSTALL oracle FROM community; LOAD oracle;` execute with zero external Oracle SDK or runtime libraries installed.
 - Both DuckDB `2.0.0` (`main`, `v0.3.1`) and DuckDB `1.5.6` (`feat/duckdb-v1.5.6`) build cleanly in `duckdb/community-extensions`.
 - Adding a new OCI entrypoint requires declaring its C signature in `src/include/oracle_oci_api.hpp` and resolving its symbol in `src/oracle_oci_api.cpp::ResolveSymbols`.
-
-[^oci-hdr]: `src/include/oracle_oci_api.hpp` — In-tree OCI C ABI types, constants, and 22 function signatures.
-[^oci-src]: `src/oracle_oci_api.cpp::OCIInitClient` — Thread-safe lazy `dlopen`/`LoadLibraryA` OCI symbol loader.
-[^cmake-lists]: `CMakeLists.txt` — CMake build linking only against `CMAKE_DL_LIBS`.

@@ -36,3 +36,4 @@ test/integration_temp.test
 *.db
 .agents/scratch/
 uv.toml
+.npmrc

@@ -2,8 +2,8 @@
 type: Pattern
 title: OCI RAII Handle & Descriptor Management
 description: Smart pointer deleters and RAII wrappers for OCI handles and descriptors preventing resource leaks in C++.
-scope: pattern
-domain: oracle
+x-scope: pattern
+x-domain: oracle
 status: stable
 tags: [oracle, oci, raii, memory-management, smart-pointers]
 generated:
@@ -15,13 +15,13 @@ verified:
     commit: 36539f3
 sources:
   - id: oci-utils
-    resource: src/include/oracle_utils.hpp::OCIHandleFreeDeleter
+    resource: repo:src/include/oracle_utils.hpp::OCIHandleFreeDeleter
     title: RAII OCI handle and descriptor deleters and statement allocation helpers
   - id: conn-ctx
-    resource: src/oracle_connection.cpp::OracleContext::~OracleContext
+    resource: repo:src/oracle_connection.cpp::OracleContext::~OracleContext
     title: Ordered OCI handle teardown with co-owned std::shared_ptr<OCIEnv>
   - id: oracle-scan
-    resource: src/oracle_scan.cpp::OracleInitGlobal
+    resource: repo:src/oracle_scan.cpp::OracleInitGlobal
     title: Statement lifetime across bind, global init, and scan pipeline phases
 ---
 
@@ -107,7 +107,3 @@ DuckDB splits table function execution into distinct stages[^oracle-scan]:
 3. **Scan Phase (`OracleQueryFunction`)**: Executes and fetches row batches from the prepared cursor in `OracleScanState` and converts OCI buffers into DuckDB vectors.
 
 Every `OracleContext` co-owns a `std::shared_ptr<OCIEnv>`, and prepared statements release cleanly via `OCIHandleFree` (`OCI_HTYPE_STMT`) before the connection and environment handles are destroyed[^conn-ctx].
-
-[^oci-utils]: `src/include/oracle_utils.hpp::OCIHandleFreeDeleter` — RAII OCI handle and descriptor deleters and statement allocation helpers.
-[^conn-ctx]: `src/oracle_connection.cpp::OracleContext::~OracleContext` — Ordered OCI handle teardown with co-owned `std::shared_ptr<OCIEnv>`.
-[^oracle-scan]: `src/oracle_scan.cpp::OracleInitGlobal` — Statement lifetime across bind, global init, and scan pipeline phases.

@@ -2,8 +2,8 @@
 type: Architecture
 title: DuckDB Extension Architecture & Subsystems
 description: Extension loading lifecycle, catalog integration, storage extension registration, and secret management in DuckDB.
-scope: architecture
-domain: duckdb
+x-scope: architecture
+x-domain: duckdb
 status: stable
 tags: [duckdb, extension-api, catalog, storage-extension, secret-manager]
 generated:
@@ -15,22 +15,22 @@ verified:
     commit: 36539f3
 sources:
   - id: ext-entry
-    resource: src/oracle_extension.cpp::LoadInternal
+    resource: repo:src/oracle_extension.cpp::LoadInternal
     title: Extension entrypoint, function registration, and storage extension hook
   - id: storage-ext
-    resource: src/storage/oracle_storage_extension.cpp::OracleAttach
+    resource: repo:src/storage/oracle_storage_extension.cpp::OracleAttach
     title: Per-ATTACH OracleCatalogState creation and transaction manager registration
   - id: catalog-state
-    resource: src/storage/oracle_catalog.cpp::OracleCatalogState
+    resource: repo:src/storage/oracle_catalog.cpp::OracleCatalogState
     title: Per-ATTACH metadata queries, cache generation counter, and pooled connection release
   - id: schema-entry
-    resource: src/storage/oracle_schema_entry.cpp::OracleCatalog
+    resource: repo:src/storage/oracle_schema_entry.cpp::OracleCatalog
     title: Direct Catalog and SchemaCatalogEntry inheritance and PlanInsert routing
   - id: table-entry
-    resource: src/storage/oracle_table_entry.cpp::OracleTableEntry::LoadColumns
+    resource: repo:src/storage/oracle_table_entry.cpp::OracleTableEntry::LoadColumns
     title: Column metadata, NotNullConstraint, and ALL_TABLES.NUM_ROWS discovery
   - id: secret-mgr
-    resource: src/oracle_secret.cpp::RegisterOracleSecret
+    resource: repo:src/oracle_secret.cpp::RegisterOracleSecret
     title: DuckDB SecretManager TYPE oracle registration
 ---
 
@@ -142,10 +142,3 @@ ATTACH '' AS ora (TYPE oracle, SECRET my_oracle);
 ```
 
 The extension resolves secrets during `ATTACH` or table function invocation via `ResolveOracleConnection` (`src/oracle_connection_resolver.cpp`), automatically parsing wallet paths, credentials, and host descriptors.
-
-[^ext-entry]: `src/oracle_extension.cpp::LoadInternal` — Extension entrypoint, function registration, and storage extension hook.
-[^storage-ext]: `src/storage/oracle_storage_extension.cpp::OracleAttach` — Per-`ATTACH` `OracleCatalogState` creation and transaction manager registration.
-[^catalog-state]: `src/storage/oracle_catalog.cpp::OracleCatalogState` — Per-`ATTACH` metadata queries, cache generation counter, and pooled connection release.
-[^schema-entry]: `src/storage/oracle_schema_entry.cpp::OracleCatalog` — Direct `Catalog` and `SchemaCatalogEntry` inheritance and `PlanInsert` routing.
-[^table-entry]: `src/storage/oracle_table_entry.cpp::OracleTableEntry::LoadColumns` — Column metadata, `NotNullConstraint`, and `ALL_TABLES.NUM_ROWS` discovery.
-[^secret-mgr]: `src/oracle_secret.cpp::RegisterOracleSecret` — DuckDB SecretManager `TYPE oracle` registration.

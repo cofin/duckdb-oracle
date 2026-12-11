@@ -1,12 +1,13 @@
 # AGENTS.md — `duckdb-oracle`
 
-Native C++17 DuckDB extension (`v0.3.2` on `main` targeting DuckDB `v2.0.0` LTS; `v0.2.4` on `feat/duckdb-v1.5.6` targeting DuckDB `v1.5.6`) providing direct read and write access to Oracle databases via in-tree OCI C ABI declarations and lazy runtime dynamic loading (`dlopen`/`LoadLibraryA`).
+Native C++17 DuckDB extension (`v0.3.3` on `main` targeting DuckDB `v2.0.1`; `v0.2.4` on `feat/duckdb-v1.5.6` targeting DuckDB `v1.5.6`) providing direct read and write access to Oracle databases via in-tree OCI C ABI declarations and lazy runtime dynamic loading (`dlopen`/`LoadLibraryA`).
 
 ## Context Pointers
 
-- **OKF v0.2 Bundle Root**: [.agents/bundles/index.md](.agents/bundles/index.md)
-- **Project Workflow & Verification Gates**: [.agents/bundles/knowledge/workflow.md](.agents/bundles/knowledge/workflow.md)
+- **OKF v0.3 Bundle Root**: [.agents/bundles/index.md](.agents/bundles/index.md)
+- **Project Workflow & Verification Checks**: [.agents/bundles/knowledge/workflow.md](.agents/bundles/knowledge/workflow.md)
 - **Knowledge Base Index**: [.agents/bundles/knowledge/index.md](.agents/bundles/knowledge/index.md)
+- **Testing Rules**: [test/AGENTS.md](test/AGENTS.md)
 - **Project-Local Skills & Subagents**: [.agents/skills/index.md](.agents/skills/index.md)
   - Oracle OCI (`OCI`): [.agents/skills/oracle-oci/SKILL.md](.agents/skills/oracle-oci/SKILL.md) | [.agents/skills/review-oracle-oci/SKILL.md](.agents/skills/review-oracle-oci/SKILL.md)
   - DuckDB Extension (`DDB`): [.agents/skills/duckdb-extension/SKILL.md](.agents/skills/duckdb-extension/SKILL.md) | [.agents/skills/review-duckdb-extension/SKILL.md](.agents/skills/review-duckdb-extension/SKILL.md)

@@ -2,37 +2,37 @@
 type: Domain
 title: DuckDB Community Extensions Registry, Multi-Version Distribution & Invariants
 description: Architecture of the official DuckDB community extensions registry, multi-track version routing (ref vs variegata), zero-compile-time-dependency packaging, and compatibility matrix mechanics.
-scope: domain
-domain: duckdb
+x-scope: domain
+x-domain: duckdb
 status: stable
 tags: [duckdb, community-extensions, distribution, ci-cd, versioning]
 generated:
-  by: flow/0.27.0
-  at: 2026-11-07T17:36:00Z
+  by: agent:bb-learn
+  at: 2026-12-11T00:36:00Z
 verified:
   - by: agent:bb-learn
-    at: 2026-11-15T18:18:00Z
-    commit: 499ea2c
+    at: 2026-12-11T00:36:00Z
+    commit: 91fca40
 sources:
   - id: desc-yml
-    resource: description.yml
+    resource: repo:description.yml
     title: Extension metadata, excluded platforms, and community documentation
   - id: cmake-lists
-    resource: CMakeLists.txt
+    resource: repo:CMakeLists.txt
     title: Zero-SDK CMake build linking only against CMAKE_DL_LIBS
   - id: oci-api
-    resource: src/oracle_oci_api.cpp::OCIInitClient
+    resource: repo:src/oracle_oci_api.cpp::OCIInitClient
     title: Lazy runtime dlopen/LoadLibraryA OCI symbol resolution
   - id: bump-script
-    resource: scripts/bump_duckdb_version.sh
+    resource: repo:scripts/bump_duckdb_version.sh
     title: DuckDB version bump script preserving variegata commit refs
 ---
 
 # DuckDB Community Extensions Registry, Multi-Version Distribution & Invariants
 
 <!-- truth: start -->
-- `description.yml` defines extension metadata (`version: 0.3.2` on `main`, `0.2.4` on `feat/duckdb-v1.5.6`; `license: MIT`, `excluded_platforms`) consumed by `duckdb/community-extensions`[^desc-yml].
-- In `duckdb/community-extensions`, `repo.ref` pins the `main` release SHA for DuckDB `2.0.0` LTS and `repo.variegata` pins the `feat/duckdb-v1.5.6` release SHA for DuckDB `1.5.6` (updating published `0.3.1` `fa61951bdd3edf18bb6bf8e7169255d5ca6de635` / `79a0fe896398d0e12533241bf101d66e5650e6b6` only after release PRs merge)[^bump-script].
+- `description.yml` defines extension metadata (`version: 0.3.3` on `main` targeting DuckDB `v2.0.1`, `0.2.4` on `feat/duckdb-v1.5.6`; `license: MIT`, `excluded_platforms`) consumed by `duckdb/community-extensions`[^desc-yml].
+- In `duckdb/community-extensions`, `repo.ref` pins the `main` release SHA for DuckDB `2.0.x` (Cyanoptera) and `repo.variegata` pins the `feat/duckdb-v1.5.6` release SHA for DuckDB `1.5.6` (Variegata); update the upstream descriptor (`0.3.2` at `d872f52f0a46c38c5f17b29b6e06f4a01eef0426` / `30e2c0e4588f7dbff54804666d773e2012ee2c90`) only after release PRs merge[^bump-script].
 - Never write `vcpkg_commit` hashes into `repo.variegata`, and never link `libclntsh` at build time (`CMakeLists.txt` links only `${CMAKE_DL_LIBS}`) because upstream `generate_docs.yml` runs `FORCE INSTALL oracle; LOAD oracle;` on clean runners without Oracle Instant Client installed[^cmake-lists][^oci-api].
 <!-- truth: end -->
 
@@ -46,7 +46,7 @@ The community registry tracks extensions via individual YAML descriptors under `
 extension:
   name: oracle
   description: Connect DuckDB directly to Oracle databases for reading and writing tables, with catalog integration, pushdown, spatial geometry, and vector support
-  version: 0.3.1
+  version: 0.3.2
   language: C++
   build: cmake
   license: MIT
@@ -56,21 +56,21 @@ extension:
 
 repo:
   github: cofin/duckdb-oracle
-  ref: fa61951bdd3edf18bb6bf8e7169255d5ca6de635
-  variegata: 79a0fe896398d0e12533241bf101d66e5650e6b6
+  ref: d872f52f0a46c38c5f17b29b6e06f4a01eef0426
+  variegata: 30e2c0e4588f7dbff54804666d773e2012ee2c90
 ```
 
 ### Key Field Semantics
 
-1. **`extension.version`**: Semver version of the extension package (`0.3.1`), matching the release tag and internal `EXT_VERSION_ORACLE` string[^desc-yml].
+1. **`extension.version`**: Semver version of the extension package (`0.3.3` on `main`, `0.3.2` published in `duckdb/community-extensions`), matching the release tag and internal `EXT_VERSION_ORACLE` string[^desc-yml].
 2. **`extension.excluded_platforms`**: Semicolon-delimited list of target platforms skipped during distribution builds[^desc-yml]:
    - `wasm_mvp`, `wasm_eh`, `wasm_threads`: WebAssembly lacks dynamic socket and C ABI library loading (`dlopen`).
    - `windows_amd64_mingw`: DuckDB Windows releases use MSVC toolchains; MinGW is unsupported for OCI DLL bindings.
    - `windows_arm64`: Oracle Instant Client lacks official Windows ARM64 native binaries.
    - `linux_amd64_musl`, `linux_arm64_musl`: Alpine/musl toolchains lack glibc symbol parity required by Oracle Instant Client.
    - `osx_amd64`: Deprecated legacy x86_64 macOS runners.
-3. **`repo.ref`**: Exact 40-character Git commit SHA used for building the current default/stable DuckDB release (DuckDB `2.0.0` LTS "Cyanoptera").
-4. **`repo.variegata`**: Exact 40-character Git commit SHA on `feat/duckdb-v1.5.6` (`79a0fe896398d0e12533241bf101d66e5650e6b6`) used for building DuckDB `1.5.6` ("Variegata").
+3. **`repo.ref`**: Exact 40-character Git commit SHA used for building the current default/stable DuckDB release (DuckDB `2.0.x` "Cyanoptera").
+4. **`repo.variegata`**: Exact 40-character Git commit SHA on `feat/duckdb-v1.5.6` used for building DuckDB `1.5.6` ("Variegata").
 
 ## Multi-Track Version Routing in `scripts/build.py`
 
@@ -91,7 +91,7 @@ elif os.environ['DUCKDB_VERSION'] != os.environ['DUCKDB_LATEST_STABLE']:
 ### Critical Rules
 - **Exact Git Commit SHAs**: Both `repo.ref` and `repo.variegata` must be exact 40-character Git object commit SHAs from `cofin/duckdb-oracle` that compile without an external OCI SDK.
 - **Never Use vcpkg Hashes**: Version bump scripts (`scripts/bump_duckdb_version.sh`) must never replace `variegata:` with `vcpkg_commit`[^bump-script]. A vcpkg commit is from Microsoft's vcpkg repository and causes `git checkout` to fail in community CI.
-- **Preserve `variegata`**: Both `repo.ref` (`main`, DuckDB `2.0.0`) and `repo.variegata` (`feat/duckdb-v1.5.6`, DuckDB `1.5.6`) include the in-tree OCI C ABI lazy loader (`src/include/oracle_oci_api.hpp` + `src/oracle_oci_api.cpp`), enabling clean builds across both DuckDB tracks.
+- **Preserve `variegata`**: Both `repo.ref` (`main`, DuckDB `2.0.x`) and `repo.variegata` (`feat/duckdb-v1.5.6`, DuckDB `1.5.6`) include the in-tree OCI C ABI lazy loader (`src/include/oracle_oci_api.hpp` + `src/oracle_oci_api.cpp`), enabling clean builds across both DuckDB tracks.
 
 ## Strict CI/CD Invariants: Zero Compile-Time Dependency & In-Tree C ABI Loading
 
@@ -118,10 +118,5 @@ Upstream DuckDB docs dynamically generate a platform compatibility matrix by que
 https://community-extensions.duckdb.org/v{version}/{platform}/{extension}.duckdb_extension.{gz|wasm}
 ```
 
-- DuckDB evaluates all active minor releases in `duckdb-web/_data/past_releases.csv` that have not reached End-of-Life (EOL), displaying the last 2 patch releases of each cycle (`1.4.4`, `1.4.5`, `1.5.5`, `1.5.6`, and `2.0.0`).
-- Setting `repo.variegata` to `79a0fe896398d0e12533241bf101d66e5650e6b6` alongside `repo.ref` (`fa61951bdd3edf18bb6bf8e7169255d5ca6de635`) enables community CI to compile and publish binaries for both DuckDB `2.0.0` and `1.5.6`.
-
-[^desc-yml]: `description.yml` — Extension metadata, excluded platforms, and community documentation.
-[^cmake-lists]: `CMakeLists.txt` — Zero-SDK CMake build linking only against `CMAKE_DL_LIBS`.
-[^oci-api]: `src/oracle_oci_api.cpp::OCIInitClient` — Lazy runtime `dlopen`/`LoadLibraryA` OCI symbol resolution.
-[^bump-script]: `scripts/bump_duckdb_version.sh` — DuckDB version bump script preserving `variegata` commit refs.
+- DuckDB evaluates all active minor releases in `duckdb-web/_data/past_releases.csv` that have not reached End-of-Life (EOL), displaying the last 2 patch releases of each cycle (`1.4.x`, `1.5.x`, and `2.0.x`).
+- Maintaining `repo.variegata` alongside `repo.ref` enables community CI to compile and publish binaries for both DuckDB `2.0.x` and `1.5.6`.

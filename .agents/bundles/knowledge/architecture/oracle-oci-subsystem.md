@@ -2,8 +2,8 @@
 type: Architecture
 title: Oracle OCI Subsystem Architecture
 description: Runtime topology, handle ownership hierarchy, connection caching, and lazy Instant Client loading for the DuckDB Oracle extension.
-scope: architecture
-domain: oracle
+x-scope: architecture
+x-domain: oracle
 status: stable
 tags: [oracle, oci, architecture, handles, connection-pooling]
 generated:
@@ -15,13 +15,13 @@ verified:
     commit: 36539f3
 sources:
   - id: oci-api
-    resource: src/oracle_oci_api.cpp::OCIInitClient
+    resource: repo:src/oracle_oci_api.cpp::OCIInitClient
     title: Lazy runtime dlopen/LoadLibraryA resolver for 22 OCI C ABI functions
   - id: conn-mgr
-    resource: src/oracle_connection_manager.cpp::OracleConnectionManager::Acquire
+    resource: repo:src/oracle_connection_manager.cpp::OracleConnectionManager::Acquire
     title: Singleton connection pool, session health checks, and handle lifecycle
   - id: conn-ctx
-    resource: src/oracle_connection.cpp::OracleContext::~OracleContext
+    resource: repo:src/oracle_connection.cpp::OracleContext::~OracleContext
     title: Hierarchical OCI handle teardown and co-owned OCIEnv lifetime
 ---
 
@@ -120,7 +120,3 @@ OCI enforces strict parent-child relationships between handles. Freeing a parent
 `duckdb-oracle` compiles with in-tree OCI C ABI declarations (`src/include/oracle_oci_api.hpp`) and zero build-time `DT_NEEDED` dependency on `libclntsh`, dynamically resolving all 22 OCI functions via `dlopen`/`dlsym` (Linux/macOS) or `LoadLibraryA`/`GetProcAddress` (Windows) in `src/oracle_oci_api.cpp` when `OracleConnectionManager::GetOrCreateEnv()` is first invoked[^oci-api]:
 - **Core Shared Object**: `libclntsh.so` / `libclntsh.so.23.1` / `libclntsh.so.21.1` / `libclntsh.so.19.1` (Linux), `libclntsh.dylib` (macOS), `oci.dll` (Windows), searched via `OCI_LIB_DIR`, `ORACLE_HOME`, system loader paths, and standard install locations.
 - **Asynchronous I/O Requirement (`libaio`)**: On Linux, Instant Client requires `libaio.so.1`. On Ubuntu 24.04 (Noble), this package is named `libaio1t64`, symlinked by `Makefile`'s `ensure_libaio` macro.
-
-[^oci-api]: `src/oracle_oci_api.cpp::OCIInitClient` — Lazy runtime `dlopen`/`LoadLibraryA` resolver for 22 OCI C ABI functions.
-[^conn-mgr]: `src/oracle_connection_manager.cpp::OracleConnectionManager::Acquire` — Singleton connection pool, session health checks, and handle lifecycle.
-[^conn-ctx]: `src/oracle_connection.cpp::OracleContext::~OracleContext` — Hierarchical OCI handle teardown and co-owned `OCIEnv` lifetime.

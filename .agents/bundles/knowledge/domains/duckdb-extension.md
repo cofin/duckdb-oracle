@@ -2,8 +2,8 @@
 type: Domain
 title: DuckDB 2.0 Vectorized Engine, Type System & Extension APIs
 description: Core DuckDB v2.0.0 vectorized execution primitives, VectorBuffer size synchronization, const/mutable Vector access, Identifier/Expression APIs, and TableFunction optimizer hooks.
-scope: domain
-domain: duckdb
+x-scope: domain
+x-domain: duckdb
 status: stable
 tags: [duckdb, vectorized-execution, datachunk, logical-type, table-function]
 generated:
@@ -15,16 +15,16 @@ verified:
     commit: 499ea2c
 sources:
   - id: oracle-scan
-    resource: src/oracle_scan.cpp::OracleQueryFunction
+    resource: repo:src/oracle_scan.cpp::OracleQueryFunction
     title: TableFunction scan execution, SetChildCardinality, and optimizer hooks
   - id: oracle-insert
-    resource: src/storage/oracle_insert.cpp::PhysicalOracleInsert::GetDataInternal
+    resource: repo:src/storage/oracle_insert.cpp::PhysicalOracleInsert::GetDataInternal
     title: Physical sink source output cardinality synchronization
   - id: oracle-write
-    resource: src/storage/oracle_write.cpp::OracleWriteGlobalState::Sink
+    resource: repo:src/storage/oracle_write.cpp::OracleWriteGlobalState::Sink
     title: UnifiedVectorFormat input vector normalization for bulk writes
   - id: oracle-pushdown
-    resource: src/oracle_pushdown.cpp::OraclePushdownComplexFilter
+    resource: repo:src/oracle_pushdown.cpp::OraclePushdownComplexFilter
     title: DuckDB 2.0 Expression accessor methods in filter pushdown
 ---
 
@@ -130,8 +130,3 @@ oracle_scan.get_table_entry = OracleGetTableEntry;
 | `get_table_entry` | `OracleGetTableEntry` | Exposes `optional_ptr<CatalogEntry>(bind_data.table_entry)` to DuckDB optimizer rules (`LogicalGet::GetTable()`). |
 | `cardinality` | `OracleCardinality` | Returns `NodeStatistics(estimated_row_count)` populated from `ALL_TABLES.NUM_ROWS` during `OracleTableEntry::LoadColumns`. |
 | `to_string` | `OracleToString` | Surfaces `Table` / `Query` and pushed-down `Filters` in `EXPLAIN` plan output. |
-
-[^oracle-scan]: `src/oracle_scan.cpp::OracleQueryFunction` — `TableFunction` scan execution, `SetChildCardinality`, and optimizer hooks.
-[^oracle-insert]: `src/storage/oracle_insert.cpp::PhysicalOracleInsert::GetDataInternal` — Physical sink source output cardinality synchronization.
-[^oracle-write]: `src/storage/oracle_write.cpp::OracleWriteGlobalState::Sink` — `UnifiedVectorFormat` input vector normalization for bulk writes.
-[^oracle-pushdown]: `src/oracle_pushdown.cpp::OraclePushdownComplexFilter` — DuckDB 2.0 `Expression` accessor methods in filter pushdown.

@@ -1,6 +1,6 @@
 # Project-Local Skills & Subagents Index
 
-Domain engineering skills, zero-context review capability skills, and paired subagents for `duckdb-oracle`.
+Domain engineering skills, independent review capability skills, and paired subagents for `duckdb-oracle`.
 
 | Domain | Rule Prefix | Engineering Skill | Review Skill | Reviewer Subagent | Specialist Subagent | Knowledge Chapters |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |

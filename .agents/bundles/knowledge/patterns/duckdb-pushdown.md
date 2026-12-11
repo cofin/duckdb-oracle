@@ -2,8 +2,8 @@
 type: Pattern
 title: DuckDB Filter & Projection Pushdown Optimization
 description: Translating DuckDB TableFilterSet expressions and column projections into Oracle SQL WHERE clauses and projection lists.
-scope: pattern
-domain: duckdb
+x-scope: pattern
+x-domain: duckdb
 status: stable
 tags: [duckdb, pushdown, table-filter-set, query-optimization, sql-generation]
 generated:
@@ -15,13 +15,13 @@ verified:
     commit: 36539f3
 sources:
   - id: oracle-scan
-    resource: src/oracle_scan.cpp::BuildOutputColumnMapping
+    resource: repo:src/oracle_scan.cpp::BuildOutputColumnMapping
     title: Projection pushdown and filter column pruning in OracleInitGlobal
   - id: pushdown-complex
-    resource: src/oracle_pushdown.cpp::OraclePushdownComplexFilter
+    resource: repo:src/oracle_pushdown.cpp::OraclePushdownComplexFilter
     title: Complex filter pushdown extraction and expression removal
   - id: pushdown-set
-    resource: src/oracle_pushdown.cpp::OraclePushdownFilterSet
+    resource: repo:src/oracle_pushdown.cpp::OraclePushdownFilterSet
     title: TableFilterSet translation and empty-string NULL guard
 ---
 
@@ -106,7 +106,3 @@ void OraclePushdownComplexFilter(ClientContext &, LogicalGet &get,
 ### Fallback Invariant
 
 If an expression contains functions or empty-string literals not guaranteed to have identical semantics in Oracle, the translator returns `false`. DuckDB retains the expression in `expressions` and evaluates it in memory on the returned chunk, guaranteeing semantic correctness[^pushdown-complex].
-
-[^oracle-scan]: `src/oracle_scan.cpp::BuildOutputColumnMapping` — Projection pushdown and filter column pruning in `OracleInitGlobal`.
-[^pushdown-complex]: `src/oracle_pushdown.cpp::OraclePushdownComplexFilter` — Complex filter pushdown extraction and expression removal.
-[^pushdown-set]: `src/oracle_pushdown.cpp::OraclePushdownFilterSet` — `TableFilterSet` translation and empty-string `NULL` guard.
