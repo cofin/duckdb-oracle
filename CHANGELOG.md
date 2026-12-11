@@ -2,6 +2,16 @@
 
 All notable changes to the DuckDB Oracle extension are documented in this file.
 
+## [0.2.5] - 2026-12-11
+
+### Fixed
+- **UTF-8 Text Independent of `NLS_LANG`**: Created the OCI environment with `OCIEnvNlsCreate` using `AL32UTF8` for both the database and national character sets, so non-ASCII text (for example Polish diacritics and emoji) is read and written correctly when `NLS_LANG` is unset or set to a single-byte character set.
+- **`NCHAR`/`NVARCHAR2`/`NCLOB` Reads and Writes**: Set the national character set form on defines and binds for national character columns, and sized text fetch buffers so `VARCHAR2(n CHAR)` values at the 4-byte-per-character limit fit.
+- **`NVARCHAR2` Filter Pushdown Literals**: Emitted `N...` for ASCII values and `UNISTR(...)` for non-ASCII values in pushed-down comparisons, `IN`, `BETWEEN`, and `LIKE` filters on national character columns.
+
+### Changed
+- **Binary Session Collation**: Set `NLS_SORT = BINARY` and `NLS_COMP = BINARY` on every session so pushed-down string comparisons match DuckDB regardless of client locale.
+
 ## [0.2.4] - 2026-11-15
 
 ### Added

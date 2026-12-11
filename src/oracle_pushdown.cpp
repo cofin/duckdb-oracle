@@ -28,6 +28,108 @@ static string OracleQuoteStringLiteral(const string &value) {
 	return "'" + StringUtil::Replace(value, "'", "''") + "'";
 }
 
+static bool IsNationalCharOracleType(const string &oracle_type_name) {
+	auto upper = StringUtil::Upper(oracle_type_name);
+	StringUtil::Trim(upper);
+	return upper == "NVARCHAR2" || upper == "NCHAR" || upper == "NATIONAL CHAR" || upper == "NATIONAL CHARACTER";
+}
+
+static void AppendUnistrHex4(string &out, uint32_t code_unit) {
+	static const char hex_digits[] = "0123456789ABCDEF";
+	out.push_back('\\');
+	out.push_back(hex_digits[(code_unit >> 12) & 0xF]);
+	out.push_back(hex_digits[(code_unit >> 8) & 0xF]);
+	out.push_back(hex_digits[(code_unit >> 4) & 0xF]);
+	out.push_back(hex_digits[code_unit & 0xF]);
+}
+
+//! Quote a UTF-8 string as an Oracle literal. National character set targets use N'...' for ASCII values and
+//! UNISTR('...') with UTF-16 code units otherwise, so the literal survives a non-Unicode database character set.
+static bool TryQuoteOracleStringLiteral(const string &value, bool national, string &out_sql) {
+	static const size_t max_varchar_literal_bytes = 4000;
+	static const size_t max_nchar_literal_bytes = 2000;
+	if (value.find('\0') != string::npos) {
+		return false;
+	}
+	if (!national) {
+		out_sql = OracleQuoteStringLiteral(value);
+		return true;
+	}
+	bool has_non_ascii = false;
+	for (auto ch : value) {
+		if (static_cast<unsigned char>(ch) >= 0x80) {
+			has_non_ascii = true;
+			break;
+		}
+	}
+	if (!has_non_ascii) {
+		auto escaped = StringUtil::Replace(value, "'", "''");
+		if (escaped.size() > max_nchar_literal_bytes) {
+			return false;
+		}
+		out_sql = "N'" + escaped + "'";
+		return true;
+	}
+	string body;
+	for (size_t i = 0; i < value.size();) {
+		auto b0 = static_cast<unsigned char>(value[i]);
+		if (b0 < 0x80) {
+			if (b0 == '\'') {
+				body += "''";
+			} else if (b0 == '\\') {
+				body += "\\\\";
+			} else if (b0 < 0x20 || b0 == 0x7F) {
+				AppendUnistrHex4(body, b0);
+			} else {
+				body.push_back(static_cast<char>(b0));
+			}
+			i += 1;
+		} else {
+			uint32_t cp = 0;
+			size_t seq_len = 0;
+			if ((b0 & 0xE0) == 0xC0) {
+				seq_len = 2;
+				cp = b0 & 0x1F;
+			} else if ((b0 & 0xF0) == 0xE0) {
+				seq_len = 3;
+				cp = b0 & 0x0F;
+			} else if ((b0 & 0xF8) == 0xF0) {
+				seq_len = 4;
+				cp = b0 & 0x07;
+			} else {
+				return false;
+			}
+			if (i + seq_len > value.size()) {
+				return false;
+			}
+			for (size_t k = 1; k < seq_len; k++) {
+				auto bk = static_cast<unsigned char>(value[i + k]);
+				if ((bk & 0xC0) != 0x80) {
+					return false;
+				}
+				cp = (cp << 6) | (bk & 0x3F);
+			}
+			if ((seq_len == 2 && cp < 0x80) || (seq_len == 3 && cp < 0x800) || (seq_len == 4 && cp < 0x10000) ||
+			    cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF)) {
+				return false;
+			}
+			if (cp <= 0xFFFF) {
+				AppendUnistrHex4(body, cp);
+			} else {
+				uint32_t adjusted = cp - 0x10000;
+				AppendUnistrHex4(body, 0xD800 | (adjusted >> 10));
+				AppendUnistrHex4(body, 0xDC00 | (adjusted & 0x3FF));
+			}
+			i += seq_len;
+		}
+		if (body.size() > max_varchar_literal_bytes) {
+			return false;
+		}
+	}
+	out_sql = "UNISTR('" + body + "')";
+	return true;
+}
+
 static bool ConstantToSQL(Expression &expr, string &out_sql, const string &oracle_type_name = "") {
 	if (expr.type != ExpressionType::VALUE_CONSTANT) {
 		return false;
@@ -44,8 +146,7 @@ static bool ConstantToSQL(Expression &expr, string &out_sql, const string &oracl
 		if (str_val.empty()) {
 			return false;
 		}
-		out_sql = OracleQuoteStringLiteral(str_val);
-		return true;
+		return TryQuoteOracleStringLiteral(str_val, IsNationalCharOracleType(oracle_type_name), out_sql);
 	}
 	case LogicalTypeId::DATE: {
 		auto date = DateValue::Get(c.value);
@@ -424,9 +525,12 @@ static bool TryExtractLike(Expression &expr, const vector<string> &names, const 
 		return false;
 	}
 
+	const auto &oracle_type = oracle_type_names[col_idx];
+	const bool is_national = IsNationalCharOracleType(oracle_type);
+
 	if (function_name == "~~" && fn.children.size() == 2) {
 		string pattern_sql;
-		if (!ConstantToSQL(*fn.children[1], pattern_sql) || pattern_sql == "NULL") {
+		if (!ConstantToSQL(*fn.children[1], pattern_sql, oracle_type) || pattern_sql == "NULL") {
 			return false;
 		}
 		out_clause = StringUtil::Format("%s LIKE %s", ColumnRefSQL(names[col_idx]).c_str(), pattern_sql.c_str());
@@ -436,12 +540,14 @@ static bool TryExtractLike(Expression &expr, const vector<string> &names, const 
 	if (function_name == "like_escape" && fn.children.size() == 3) {
 		string pattern_sql;
 		string escape_value;
-		if (!ConstantToSQL(*fn.children[1], pattern_sql) || !StringConstantValue(*fn.children[2], escape_value) ||
-		    pattern_sql == "NULL" || escape_value.size() != 1) {
+		string escape_sql;
+		if (!ConstantToSQL(*fn.children[1], pattern_sql, oracle_type) ||
+		    !StringConstantValue(*fn.children[2], escape_value) || pattern_sql == "NULL" || escape_value.size() != 1 ||
+		    !TryQuoteOracleStringLiteral(escape_value, is_national, escape_sql)) {
 			return false;
 		}
 		out_clause = StringUtil::Format("%s LIKE %s ESCAPE %s", ColumnRefSQL(names[col_idx]).c_str(),
-		                                pattern_sql.c_str(), OracleQuoteStringLiteral(escape_value).c_str());
+		                                pattern_sql.c_str(), escape_sql.c_str());
 		return true;
 	}
 
@@ -459,9 +565,14 @@ static bool TryExtractLike(Expression &expr, const vector<string> &names, const 
 		} else {
 			escaped = "%" + escaped + "%";
 		}
-		auto escape_sql = OracleQuoteStringLiteral("\\");
+		string pattern_sql;
+		string escape_sql;
+		if (!TryQuoteOracleStringLiteral(escaped, is_national, pattern_sql) ||
+		    !TryQuoteOracleStringLiteral("\\", is_national, escape_sql)) {
+			return false;
+		}
 		out_clause = StringUtil::Format("%s LIKE %s ESCAPE %s", ColumnRefSQL(names[col_idx]).c_str(),
-		                                OracleQuoteStringLiteral(escaped).c_str(), escape_sql.c_str());
+		                                pattern_sql.c_str(), escape_sql.c_str());
 		return true;
 	}
 

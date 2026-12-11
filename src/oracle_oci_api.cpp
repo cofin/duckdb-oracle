@@ -20,7 +20,7 @@ namespace duckdb {
 namespace {
 
 struct OCIFunctionTable {
-	decltype(&::duckdb::OCIEnvCreate) pOCIEnvCreate = nullptr;
+	decltype(&::duckdb::OCIEnvNlsCreate) pOCIEnvNlsCreate = nullptr;
 	decltype(&::duckdb::OCIHandleAlloc) pOCIHandleAlloc = nullptr;
 	decltype(&::duckdb::OCIHandleFree) pOCIHandleFree = nullptr;
 	decltype(&::duckdb::OCIDescriptorFree) pOCIDescriptorFree = nullptr;
@@ -167,7 +167,7 @@ void EnsureOCILoaded() {
 	}
 
 	OCIFunctionTable resolved;
-	resolved.pOCIEnvCreate = ResolveOCISymbol<decltype(resolved.pOCIEnvCreate)>(handle, "OCIEnvCreate");
+	resolved.pOCIEnvNlsCreate = ResolveOCISymbol<decltype(resolved.pOCIEnvNlsCreate)>(handle, "OCIEnvNlsCreate");
 	resolved.pOCIHandleAlloc = ResolveOCISymbol<decltype(resolved.pOCIHandleAlloc)>(handle, "OCIHandleAlloc");
 	resolved.pOCIHandleFree = ResolveOCISymbol<decltype(resolved.pOCIHandleFree)>(handle, "OCIHandleFree");
 	resolved.pOCIDescriptorFree = ResolveOCISymbol<decltype(resolved.pOCIDescriptorFree)>(handle, "OCIDescriptorFree");
@@ -197,11 +197,12 @@ void EnsureOCILoaded() {
 	g_oci_loaded.store(true, std::memory_order_release);
 }
 
-sword OCIEnvCreate(OCIEnv **envp, ub4 mode, dvoid *ctxp, dvoid *(*malocfp)(dvoid *ctxp, size_t size),
-                   dvoid *(*ralocfp)(dvoid *ctxp, dvoid *memptr, size_t newsize),
-                   void (*mfreefp)(dvoid *ctxp, dvoid *memptr), size_t xtramem_sz, dvoid **usrmempp) {
+sword OCIEnvNlsCreate(OCIEnv **envp, ub4 mode, dvoid *ctxp, dvoid *(*malocfp)(dvoid *ctxp, size_t size),
+                      dvoid *(*ralocfp)(dvoid *ctxp, dvoid *memptr, size_t newsize),
+                      void (*mfreefp)(dvoid *ctxp, dvoid *memptr), size_t xtramem_sz, dvoid **usrmempp, ub2 charset,
+                      ub2 ncharset) {
 	EnsureOCILoaded();
-	return g_oci.pOCIEnvCreate(envp, mode, ctxp, malocfp, ralocfp, mfreefp, xtramem_sz, usrmempp);
+	return g_oci.pOCIEnvNlsCreate(envp, mode, ctxp, malocfp, ralocfp, mfreefp, xtramem_sz, usrmempp, charset, ncharset);
 }
 
 sword OCIHandleAlloc(const dvoid *parenth, dvoid **hndlpp, const ub4 type, const size_t xtramem_sz, dvoid **usrmempp) {

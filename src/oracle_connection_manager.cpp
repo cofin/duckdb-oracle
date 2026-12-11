@@ -177,7 +177,8 @@ std::shared_ptr<OCIEnv> OracleConnectionManager::GetOrCreateEnv() {
 	if (!env) {
 		EnsureOCILoaded();
 		OCIEnv *raw_env = nullptr;
-		CheckOCIError(OCIEnvCreate(&raw_env, OCI_THREADED | OCI_OBJECT, nullptr, nullptr, nullptr, nullptr, 0, nullptr),
+		CheckOCIError(OCIEnvNlsCreate(&raw_env, OCI_THREADED | OCI_OBJECT, nullptr, nullptr, nullptr, nullptr, 0,
+		                              nullptr, OCI_CHARSET_AL32UTF8, OCI_CHARSET_AL32UTF8),
 		              nullptr, "Failed to create OCI environment");
 		env = std::shared_ptr<OCIEnv>(raw_env, [](OCIEnv *p) {
 			if (p) {
@@ -421,7 +422,9 @@ std::shared_ptr<OracleContext> OracleConnectionManager::CreateConnection(const s
 		                  "NLS_DATE_FORMAT = 'YYYY-MM-DD HH24:MI:SS' "
 		                  "NLS_TIMESTAMP_FORMAT = 'YYYY-MM-DD HH24:MI:SS.FF' "
 		                  "NLS_TIMESTAMP_TZ_FORMAT = 'YYYY-MM-DD HH24:MI:SS.FFTZH:TZM' "
-		                  "NLS_NUMERIC_CHARACTERS = '.,'";
+		                  "NLS_NUMERIC_CHARACTERS = '.,' "
+		                  "NLS_SORT = 'BINARY' "
+		                  "NLS_COMP = 'BINARY'";
 		CheckOCIError(OCIStmtPrepare(stmt.get(), ctx->errhp, reinterpret_cast<const OraText *>(sql.c_str()), sql.size(),
 		                             OCI_NTV_SYNTAX, OCI_DEFAULT),
 		              ctx->errhp, "Failed to prepare NLS setup statement");

@@ -385,6 +385,294 @@ DETACH ora_num_varchar;
 statement ok
 SELECT oracle_execute(oracle_pushdown_conn(), 'DROP TABLE read_pushdown_number_varchar')
 
+# UTF-8 and NVARCHAR2 literal pushdown
+statement ok
+SELECT oracle_execute(oracle_pushdown_conn(), '
+    BEGIN
+       EXECUTE IMMEDIATE ''DROP TABLE read_pushdown_utf8'';
+    EXCEPTION
+       WHEN OTHERS THEN
+          IF SQLCODE != -942 THEN
+             RAISE;
+          END IF;
+    END;
+')
+
+statement ok
+SELECT oracle_execute(oracle_pushdown_conn(), '
+    CREATE TABLE read_pushdown_utf8 (
+        id NUMBER(10),
+        vc_col VARCHAR2(100 CHAR),
+        nvc_col NVARCHAR2(100)
+    )
+')
+
+statement ok
+SELECT oracle_execute(oracle_pushdown_conn(), 'INSERT INTO read_pushdown_utf8 VALUES (1, ''ąśćżźęółć'', N''ąśćżźęółć'')')
+
+statement ok
+SELECT oracle_execute(oracle_pushdown_conn(), 'INSERT INTO read_pushdown_utf8 VALUES (2, ''b_ascii'', N''b_ascii'')')
+
+statement ok
+SELECT oracle_execute(oracle_pushdown_conn(), 'INSERT INTO read_pushdown_utf8 VALUES (3, ''😀🚀🎉'', N''😀🚀🎉'')')
+
+statement ok
+SELECT oracle_execute(oracle_pushdown_conn(), 'INSERT INTO read_pushdown_utf8 VALUES (4, ''ĄŚĆŻŹĘÓŁĆ'', N''ĄŚĆŻŹĘÓŁĆ'')')
+
+statement ok
+SELECT oracle_clear_cache();
+
+query IT
+SELECT id, vc_col
+FROM ora_pushdown_on.duckdb_test.read_pushdown_utf8
+WHERE vc_col = 'ąśćżźęółć';
+----
+1	ąśćżźęółć
+
+query IT
+SELECT id, vc_col
+FROM ora_pushdown_off.duckdb_test.read_pushdown_utf8
+WHERE vc_col = 'ąśćżźęółć';
+----
+1	ąśćżźęółć
+
+query IT
+SELECT id, nvc_col
+FROM ora_pushdown_on.duckdb_test.read_pushdown_utf8
+WHERE nvc_col = 'ąśćżźęółć';
+----
+1	ąśćżźęółć
+
+query I
+SELECT CASE
+    WHEN contains(oracle_debug_last_query(), 'UNISTR(''\0105\015B\0107\017C\017A\0119\00F3\0142\0107'')')
+    THEN 1 ELSE 0 END;
+----
+1
+
+query IT
+SELECT id, nvc_col
+FROM ora_pushdown_on.duckdb_test.read_pushdown_utf8
+WHERE nvc_col = 'b_ascii';
+----
+2	b_ascii
+
+query I
+SELECT CASE
+    WHEN contains(oracle_debug_last_query(), 'N''b_ascii''')
+    THEN 1 ELSE 0 END;
+----
+1
+
+query IT
+SELECT id, nvc_col
+FROM ora_pushdown_off.duckdb_test.read_pushdown_utf8
+WHERE nvc_col = 'ąśćżźęółć';
+----
+1	ąśćżźęółć
+
+query IT
+SELECT id, nvc_col
+FROM ora_pushdown_on.duckdb_test.read_pushdown_utf8
+WHERE nvc_col = '😀🚀🎉';
+----
+3	😀🚀🎉
+
+query I
+SELECT CASE
+    WHEN contains(oracle_debug_last_query(), 'UNISTR(''\D83D\DE00\D83D\DE80\D83C\DF89'')')
+    THEN 1 ELSE 0 END;
+----
+1
+
+query IT
+SELECT id, nvc_col
+FROM ora_pushdown_off.duckdb_test.read_pushdown_utf8
+WHERE nvc_col = '😀🚀🎉';
+----
+3	😀🚀🎉
+
+query IT
+SELECT id, nvc_col
+FROM ora_pushdown_on.duckdb_test.read_pushdown_utf8
+WHERE nvc_col IN ('ąśćżźęółć', '😀🚀🎉')
+ORDER BY id;
+----
+1	ąśćżźęółć
+3	😀🚀🎉
+
+query IT
+SELECT id, nvc_col
+FROM ora_pushdown_off.duckdb_test.read_pushdown_utf8
+WHERE nvc_col IN ('ąśćżźęółć', '😀🚀🎉')
+ORDER BY id;
+----
+1	ąśćżźęółć
+3	😀🚀🎉
+
+query IT
+SELECT id, nvc_col
+FROM ora_pushdown_on.duckdb_test.read_pushdown_utf8
+WHERE nvc_col LIKE 'ąść%'
+ORDER BY id;
+----
+1	ąśćżźęółć
+
+query I
+SELECT CASE
+    WHEN contains(oracle_debug_last_query(), 'LIKE UNISTR(''\0105\015B\0107%'')')
+    THEN 1 ELSE 0 END;
+----
+1
+
+query IT
+SELECT id, nvc_col
+FROM ora_pushdown_off.duckdb_test.read_pushdown_utf8
+WHERE nvc_col LIKE 'ąść%'
+ORDER BY id;
+----
+1	ąśćżźęółć
+
+query IT
+SELECT id, nvc_col
+FROM ora_pushdown_on.duckdb_test.read_pushdown_utf8
+WHERE nvc_col LIKE 'ą%ć'
+ORDER BY id;
+----
+1	ąśćżźęółć
+
+query I
+SELECT CASE
+    WHEN contains(oracle_debug_last_query(), 'LIKE UNISTR(''\0105%\0107'')')
+    THEN 1 ELSE 0 END;
+----
+1
+
+query IT
+SELECT id, nvc_col
+FROM ora_pushdown_off.duckdb_test.read_pushdown_utf8
+WHERE nvc_col LIKE 'ą%ć'
+ORDER BY id;
+----
+1	ąśćżźęółć
+
+query IT
+SELECT id, nvc_col
+FROM ora_pushdown_on.duckdb_test.read_pushdown_utf8
+WHERE prefix(nvc_col, 'ąść')
+ORDER BY id;
+----
+1	ąśćżźęółć
+
+query I
+SELECT CASE
+    WHEN contains(oracle_debug_last_query(), 'LIKE UNISTR(''\0105\015B\0107%'')')
+    THEN 1 ELSE 0 END;
+----
+1
+
+query IT
+SELECT id, nvc_col
+FROM ora_pushdown_off.duckdb_test.read_pushdown_utf8
+WHERE prefix(nvc_col, 'ąść')
+ORDER BY id;
+----
+1	ąśćżźęółć
+
+query IT
+SELECT id, nvc_col
+FROM ora_pushdown_on.duckdb_test.read_pushdown_utf8
+WHERE contains(nvc_col, 'żźę')
+ORDER BY id;
+----
+1	ąśćżźęółć
+
+query I
+SELECT CASE
+    WHEN contains(oracle_debug_last_query(), 'LIKE UNISTR(''%\017C\017A\0119%'')')
+    THEN 1 ELSE 0 END;
+----
+1
+
+query IT
+SELECT id, nvc_col
+FROM ora_pushdown_off.duckdb_test.read_pushdown_utf8
+WHERE contains(nvc_col, 'żźę')
+ORDER BY id;
+----
+1	ąśćżźęółć
+
+query IT
+SELECT id, vc_col
+FROM ora_pushdown_on.duckdb_test.read_pushdown_utf8
+WHERE vc_col > 'b_ascii'
+ORDER BY id;
+----
+1	ąśćżźęółć
+3	😀🚀🎉
+4	ĄŚĆŻŹĘÓŁĆ
+
+query IT
+SELECT id, vc_col
+FROM ora_pushdown_off.duckdb_test.read_pushdown_utf8
+WHERE vc_col > 'b_ascii'
+ORDER BY id;
+----
+1	ąśćżźęółć
+3	😀🚀🎉
+4	ĄŚĆŻŹĘÓŁĆ
+
+query I
+SELECT COUNT(*)
+FROM ora_pushdown_on.duckdb_test.read_pushdown_utf8
+WHERE vc_col < 'b_ascii';
+----
+0
+
+query I
+SELECT COUNT(*)
+FROM ora_pushdown_off.duckdb_test.read_pushdown_utf8
+WHERE vc_col < 'b_ascii';
+----
+0
+
+query IT
+SELECT id, nvc_col
+FROM ora_pushdown_on.duckdb_test.read_pushdown_utf8
+WHERE nvc_col BETWEEN 'ĄŚĆŻŹĘÓŁĆ' AND '😀🚀🎉'
+ORDER BY id;
+----
+1	ąśćżźęółć
+3	😀🚀🎉
+4	ĄŚĆŻŹĘÓŁĆ
+
+query IT
+SELECT id, nvc_col
+FROM ora_pushdown_off.duckdb_test.read_pushdown_utf8
+WHERE nvc_col BETWEEN 'ĄŚĆŻŹĘÓŁĆ' AND '😀🚀🎉'
+ORDER BY id;
+----
+1	ąśćżźęółć
+3	😀🚀🎉
+4	ĄŚĆŻŹĘÓŁĆ
+
+query I
+SELECT COUNT(*)
+FROM ora_pushdown_on.duckdb_test.read_pushdown_utf8
+WHERE nvc_col = repeat('😀', 500);
+----
+0
+
+query I
+SELECT CASE
+    WHEN contains(oracle_debug_last_query(), 'WHERE')
+    THEN 1 ELSE 0 END;
+----
+0
+
+statement ok
+SELECT oracle_execute(oracle_pushdown_conn(), 'DROP TABLE read_pushdown_utf8')
+
 statement ok
 DETACH ora_pushdown_on;
 

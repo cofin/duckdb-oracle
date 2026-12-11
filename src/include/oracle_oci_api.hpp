@@ -74,6 +74,11 @@ constexpr ub4 OCI_CRED_EXT = 2;
 constexpr ub4 OCI_SERVER_NOT_CONNECTED = 0;
 constexpr ub4 OCI_SERVER_NORMAL = 1;
 
+// OCI Character Set Constants
+constexpr ub2 OCI_CHARSET_AL32UTF8 = 873;
+constexpr ub1 SQLCS_IMPLICIT = 1;
+constexpr ub1 SQLCS_NCHAR = 2;
+
 // OCI Statement Types
 constexpr ub2 OCI_STMT_SELECT = 1;
 constexpr ub2 OCI_STMT_UPDATE = 2;
@@ -112,6 +117,8 @@ constexpr ub4 OCI_ATTR_PARAM_COUNT = 18;
 constexpr ub4 OCI_ATTR_USERNAME = 22;
 constexpr ub4 OCI_ATTR_PASSWORD = 23;
 constexpr ub4 OCI_ATTR_STMT_TYPE = 24;
+constexpr ub4 OCI_ATTR_CHARSET_ID = 31;
+constexpr ub4 OCI_ATTR_CHARSET_FORM = 32;
 constexpr ub4 OCI_ATTR_SERVER_STATUS = 143;
 constexpr ub4 OCI_ATTR_STMTCACHESIZE = 176;
 constexpr ub4 OCI_ATTR_CONN_TIMEOUT = 177;
@@ -169,9 +176,10 @@ void EnsureOCILoaded();
 bool IsOCILoaded() noexcept;
 
 // Dynamically dispatched OCI C API entrypoints
-sword OCIEnvCreate(OCIEnv **envp, ub4 mode, dvoid *ctxp, dvoid *(*malocfp)(dvoid *ctxp, size_t size),
-                   dvoid *(*ralocfp)(dvoid *ctxp, dvoid *memptr, size_t newsize),
-                   void (*mfreefp)(dvoid *ctxp, dvoid *memptr), size_t xtramem_sz, dvoid **usrmempp);
+sword OCIEnvNlsCreate(OCIEnv **envp, ub4 mode, dvoid *ctxp, dvoid *(*malocfp)(dvoid *ctxp, size_t size),
+                      dvoid *(*ralocfp)(dvoid *ctxp, dvoid *memptr, size_t newsize),
+                      void (*mfreefp)(dvoid *ctxp, dvoid *memptr), size_t xtramem_sz, dvoid **usrmempp, ub2 charset,
+                      ub2 ncharset);
 sword OCIHandleAlloc(const dvoid *parenth, dvoid **hndlpp, const ub4 type, const size_t xtramem_sz, dvoid **usrmempp);
 sword OCIHandleFree(dvoid *hndlp, const ub4 type);
 sword OCIDescriptorFree(dvoid *descp, const ub4 type);
