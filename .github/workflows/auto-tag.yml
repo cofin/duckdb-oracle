@@ -9,6 +9,7 @@ on:
 
 permissions:
   contents: write
+  actions: write
 
 jobs:
   auto-tag:
@@ -18,7 +19,6 @@ jobs:
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
-          token: ${{ secrets.WORKFLOW_UPDATE_TOKEN }}
 
       - name: Extract Extension Version
         id: versions
@@ -51,7 +51,7 @@ jobs:
         if: steps.versions.outputs.tag_exists != 'true'
         env:
           TAG_NAME: ${{ steps.versions.outputs.tag_name }}
-          GITHUB_TOKEN: ${{ secrets.WORKFLOW_UPDATE_TOKEN }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         shell: bash
         run: |
           # Check if tag already exists on remote
@@ -66,3 +66,9 @@ jobs:
           git tag -a "$TAG_NAME" -m "Release $TAG_NAME"
           git push origin "$TAG_NAME"
           echo "Created and pushed tag $TAG_NAME"
+
+          gh workflow run release-unsigned.yml \
+            --repo "$GITHUB_REPOSITORY" \
+            --ref "$GITHUB_REF_NAME" \
+            -f "version=${TAG_NAME}"
+          echo "Dispatched release-unsigned.yml for $TAG_NAME"
