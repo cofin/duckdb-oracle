@@ -385,9 +385,9 @@ void OracleTypeRegistry::ValidateSupported(const OracleTypeDecision &decision, c
 
 ub4 ComputeOracleFetchBufferSize(OracleTypeCategory category, bool requires_query_rewrite, idx_t data_length,
                                  idx_t char_length) {
-	constexpr idx_t MAX_FETCH_BYTES = NumericLimits<ub2>::Maximum();
-	constexpr idx_t SCALAR_FLOOR_BYTES = 64;
-	constexpr idx_t DEFAULT_STRING_FALLBACK_BYTES = 4000;
+	static constexpr idx_t MAX_FETCH_BYTES = NumericLimits<ub2>::Maximum();
+	static constexpr idx_t SCALAR_FLOOR_BYTES = 64;
+	static constexpr idx_t DEFAULT_STRING_FALLBACK_BYTES = 4000;
 
 	if (requires_query_rewrite || IsLargeOracleCategory(category)) {
 		return static_cast<ub4>(MAX_FETCH_BYTES);
