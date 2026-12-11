@@ -8,6 +8,8 @@
 
 namespace duckdb {
 
+namespace {
+
 struct OracleInsertGlobalState : public GlobalSinkState {
 	OracleInsertGlobalState(unique_ptr<OracleWriteBindData> bind_data_p, unique_ptr<OracleWriteGlobalState> gstate_p)
 	    : bind_data(std::move(bind_data_p)), gstate(std::move(gstate_p)), insert_count(0) {
@@ -18,17 +20,22 @@ struct OracleInsertGlobalState : public GlobalSinkState {
 	std::atomic<idx_t> insert_count {0};
 };
 
-struct OracleInsertLocalState : public LocalSinkState {};
+struct OracleInsertLocalState : public LocalSinkState {
+	OracleWriteLocalState write_local_state;
+};
+
+} // namespace
 
 PhysicalOracleInsert::PhysicalOracleInsert(PhysicalPlan &physical_plan, vector<LogicalType> types, string schema_name_p,
                                            string table_name_p, string connection_string_p, string wallet_path_p,
                                            OracleSettings settings_p, vector<string> column_names_p,
-                                           vector<LogicalType> column_types_p, idx_t estimated_cardinality)
+                                           vector<LogicalType> column_types_p, idx_t estimated_cardinality,
+                                           vector<OracleColumnMetadata> cached_column_metadata_p)
     : PhysicalOperator(physical_plan, PhysicalOperatorType::EXTENSION, std::move(types), estimated_cardinality),
       schema_name(std::move(schema_name_p)), table_name(std::move(table_name_p)),
       connection_string(std::move(connection_string_p)), wallet_path(std::move(wallet_path_p)),
-      settings(std::move(settings_p)), column_names(std::move(column_names_p)),
-      column_types(std::move(column_types_p)) {
+      settings(std::move(settings_p)), column_names(std::move(column_names_p)), column_types(std::move(column_types_p)),
+      cached_column_metadata(std::move(cached_column_metadata_p)) {
 }
 
 unique_ptr<GlobalSinkState> PhysicalOracleInsert::GetGlobalSinkState(ClientContext &context) const {
@@ -40,6 +47,7 @@ unique_ptr<GlobalSinkState> PhysicalOracleInsert::GetGlobalSinkState(ClientConte
 	bind_data->settings = settings;
 	bind_data->column_names = column_names;
 	bind_data->column_types = column_types;
+	bind_data->cached_column_metadata = cached_column_metadata;
 
 	PrepareOracleWriteBindData(*bind_data);
 
@@ -55,8 +63,16 @@ unique_ptr<LocalSinkState> PhysicalOracleInsert::GetLocalSinkState(ExecutionCont
 
 SinkResultType PhysicalOracleInsert::Sink(ExecutionContext &context, DataChunk &chunk, OperatorSinkInput &input) const {
 	auto &gstate = input.global_state.Cast<OracleInsertGlobalState>();
+	auto &lstate = input.local_state.Cast<OracleInsertLocalState>();
 
-	OracleWriteSink(context, *gstate.bind_data, *gstate.gstate, chunk);
+	RejectOracleWriteInExplicitTransaction(context.client);
+	try {
+		OracleWritePrepareChunk(context.client, *gstate.bind_data, lstate.write_local_state, chunk);
+	} catch (...) {
+		gstate.gstate->RollbackUncommitted();
+		throw;
+	}
+	OracleWriteSinkFormatted(context, *gstate.bind_data, *gstate.gstate, lstate.write_local_state);
 	gstate.insert_count.fetch_add(chunk.size(), std::memory_order_relaxed);
 
 	return SinkResultType::NEED_MORE_INPUT;
@@ -75,7 +91,7 @@ SinkFinalizeType PhysicalOracleInsert::Finalize(Pipeline &pipeline, Event &event
 	(void)context;
 	auto &gstate = input.global_state.Cast<OracleInsertGlobalState>();
 
-	OracleWriteFinalize(*gstate.gstate);
+	gstate.gstate->FinalizeAndCommit();
 
 	return SinkFinalizeType::READY;
 }

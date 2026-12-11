@@ -1,12 +1,21 @@
 ---
 name: review-duckdb-extension
 description: "Use when reviewing changes to DuckDB 2.0 extension entrypoints, Catalog/Schema/Table entries, TableFunction optimizer hooks, DataChunk vector population, filter/projection pushdown, PhysicalOracleInsert sink writes, sqllogictest files, or community extension descriptors in src/*, test/*, or description.yml."
+paths:
+  - "src/oracle_extension.cpp"
+  - "src/oracle_scan.cpp"
+  - "src/oracle_pushdown.cpp"
+  - "src/oracle_functions.cpp"
+  - "src/storage/**"
+  - "extension_config.cmake"
+  - "description.yml"
+  - "test/**"
 ---
 
 # DuckDB Extension Review Skill (`review-duckdb-extension`)
 
 <!-- truth: start -->
-- Audit every `DataChunk` vector mutation, `Catalog`/`SchemaCatalogEntry` override, `TableFunction` callback, filter pushdown rule, physical sink write, and `sqllogictest` assertion against `references/checklist.md` (`DDB-01` through `DDB-08`).
+- Audit every `DataChunk` vector mutation, `Catalog`/`SchemaCatalogEntry` override, `TableFunction` callback, filter pushdown rule, physical sink write, and `sqllogictest` assertion against `references/checklist.md` (`DDB-01` through `DDB-10`).
 - Consult `references/false-positive-suppressions.md` (`FP-DDB-01` through `FP-DDB-05`) before reporting findings so intentional patterns are not flagged.
 - Require file and symbol citations (`path/to/file:line` or `path/to/file::Symbol`) for every reported finding.
 <!-- truth: end -->

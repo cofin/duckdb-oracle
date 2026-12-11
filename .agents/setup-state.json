@@ -3,7 +3,7 @@
   "last_successful_step": "complete",
   "root_directory": ".agents",
   "bundle_root": ".agents/bundles",
-  "okf_version": "0.2",
+  "okf_version": "0.3",
   "workflow_preferences": {
     "ignore_policy": "shared",
     "canonical_commands": {
@@ -15,7 +15,12 @@
     },
     "chapter_gate": "targeted",
     "sha_tracking": "strict",
-    "stop_gate": "enforce"
+    "stop_gate": "enforce",
+    "spec_branch": null,
+    "feedback_store_dir": "bb-feedback",
+    "slow_check_targets": [
+      "integration"
+    ]
   },
-  "schema_version": "0.2"
+  "schema_version": "0.3"
 }

@@ -13,7 +13,7 @@ Persistent, evidence-backed engineering knowledge for `duckdb-oracle`.
 
 ### Domains
 * [Oracle OCI Domain Concepts & Execution Lifecycle](domains/oracle-oci.md) - OCI statement execution lifecycle, parameter binding, indicator variables, SQLT external data types, and error handling.
-* [DuckDB 2.0 Vectorized Engine, Type System & Extension APIs](domains/duckdb-extension.md) - DuckDB v2.0.0 vectorized execution primitives, VectorBuffer size synchronization, const/mutable Vector access, Identifier/Expression APIs, and TableFunction optimizer hooks.
+* [DuckDB 2.0 Vectorized Engine, Type System & Extension APIs](domains/duckdb-extension.md) - DuckDB 2.0 vectorized execution primitives, VectorBuffer size synchronization, const/mutable Vector access, Identifier/Expression APIs, and TableFunction optimizer hooks.
 * [DuckDB Community Extensions Registry, Multi-Version Distribution & Invariants](domains/community-extensions.md) - Architecture of the official DuckDB community extensions registry, multi-track version routing (`ref` vs `variegata`), zero-compile-time-dependency packaging, and compatibility matrix mechanics.
 
 ### Patterns
@@ -23,8 +23,8 @@ Persistent, evidence-backed engineering knowledge for `duckdb-oracle`.
 * [DuckDB Write Pipeline: Sink, Combine & Finalize](patterns/duckdb-write-pipeline.md) - Implementation of DuckDB's PhysicalOperator Sink pattern for high-speed writes into Oracle tables via PhysicalOracleInsert.
 
 ### Standards
-* [Project Management & Flow OKF v0.2 Lifecycle](standards/project-management.md) - Spec-first chaptered planning, OKF v0.2 bundle architecture, authoritative task worksheets, and direct Markdown + Git continuity.
-* [Engineering Discipline & Verification Standards](standards/development-discipline.md) - Public-seam vertical-slice TDD, hypothesis-driven bug diagnosis, signed conventional commits, and zero-slop code standards.
+* [Project Management & OKF v0.3 Lifecycle](standards/project-management.md) - Spec-first chaptered planning, OKF v0.3 bundle architecture, authoritative task worksheets, and direct Markdown + Git continuity.
+* [Engineering Discipline & Verification Standards](standards/development-discipline.md) - Public-seam TDD, hypothesis-driven bug diagnosis, signed conventional commits, and plain code standards.
 
 ### Testing
 * [DuckDB Test Harness Architecture & Suites](testing/duckdb-test-harness.md) - DuckDB testing framework, sqllogictest syntax, C++ unit test runner, and containerized Oracle integration tests.

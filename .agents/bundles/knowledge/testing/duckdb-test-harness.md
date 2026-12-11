@@ -2,8 +2,8 @@
 type: Testing
 title: DuckDB Test Harness Architecture & Suites
 description: DuckDB testing framework, sqllogictest syntax, C++ unit test runner, and containerized Oracle integration tests.
-scope: testing
-domain: duckdb
+x-scope: testing
+x-domain: duckdb
 status: stable
 tags: [duckdb, testing, sqllogictest, integration-tests, test-harness]
 generated:
@@ -11,20 +11,20 @@ generated:
   at: 2026-11-07T17:36:00Z
 verified:
   - by: agent:bb-learn
-    at: 2026-11-15T18:18:00Z
-    commit: 499ea2c
+    at: 2026-12-11T16:00:00Z
+    commit: 293c117
 sources:
   - id: makefile
-    resource: Makefile
+    resource: repo:Makefile
     title: test-unit and integration Makefile targets
   - id: test-script
-    resource: scripts/test_integration.sh
+    resource: repo:scripts/test_integration.sh
     title: Containerized Oracle Free 23ai integration test runner script
   - id: unit-surface
-    resource: test/unit_tests/test_public_surface.test
+    resource: repo:test/unit_tests/test_public_surface.test
     title: Offline unit test verifying registered functions, settings, and secret types
   - id: init-sql
-    resource: test/integration_tests/init_sql/01_setup.sql
+    resource: repo:test/integration_tests/init_sql/01_setup.sql
     title: Containerized Oracle FREEPDB1 test user and fixture initialization
 ---
 
@@ -32,7 +32,7 @@ sources:
 
 <!-- truth: start -->
 - `make test-unit` executes all 17 `.test` files under `test/unit_tests/` via `./build/release/test/unittest` and must pass on clean hosts without Oracle Instant Client or an Oracle container installed[^makefile][^unit-surface].
-- `make integration` installs Oracle Instant Client Basic on Linux (`make configure_oci`), launches `gvenzl/oracle-free:23-slim` via `scripts/test_integration.sh`, seeds `test/integration_tests/init_sql/01_setup.sql`, and executes all 22 `.test` files under `test/integration_tests/`[^makefile][^test-script][^init-sql].
+- `make integration` installs Oracle Instant Client Basic on Linux (`make configure_oci`), launches `gvenzl/oracle-free:23-slim` via `scripts/test_integration.sh`, seeds `test/integration_tests/init_sql/01_setup.sql`, executes all 22 `.test` files under `test/integration_tests/` using `${INTEGRATION_TEMP_TEST_FILE}` (`test/integration_temp.test`), and runs dual `NLS_LANG` encoding passes (`env -u NLS_LANG` and `env NLS_LANG=POLISH_POLAND.EE8MSWIN1250`) over `type_conversion.test`, `pushdown.test`, and `write.test`[^makefile][^test-script][^init-sql].
 - Add new tests into the canonical `test/unit_tests/` or `test/integration_tests/` `.test` file matching the subsystem—never create standalone `test_*remediation*.test` or `test_*audit*.test` files.
 - Unit tests that trigger a connection attempt must match both offline missing-library errors (`Oracle Instant Client shared library`) and live connection errors (`Cannot connect to database`) via `<REGEX>:` so they pass both on clean CI runners and developer workstations with Instant Client installed.
 <!-- truth: end -->
@@ -128,7 +128,7 @@ Integration testing is orchestrated by `scripts/test_integration.sh`[^test-scrip
 - **Healthcheck & Startup**: Polls the container until Oracle signals database readiness (`FREEPDB1` open for read/write).
 - **Timezone & Decimal Assertions**: Run with `TZ=America/New_York` when verifying zoned timestamps (`type_conversion.test`), inspect Oracle `NUMBER` writes via `TO_CHAR(..., 'TM9')`, and note DuckDB omits leading zeros in `DECIMAL(p, p)::VARCHAR` (for example `.00012`).
 - **Initialization**: Mounts and runs scripts in `test/integration_tests/init_sql/`[^init-sql].
-- **Execution**: Runs `./build/release/test/unittest` against `test/integration_tests/` with `ORACLE_USER`, `ORACLE_PASSWORD`, `ORACLE_SERVICE`, `ORACLE_HOST`, and `ORACLE_PORT`.
+- **Execution & Dual `NLS_LANG` Matrix**: Runs `./build/release/test/unittest` against `test/integration_tests/` via `run_integration_test_file()` with `ORACLE_USER`, `ORACLE_PASSWORD`, `ORACLE_SERVICE`, `ORACLE_HOST`, and `ORACLE_PORT` rendered into `test/integration_temp.test` (`LEGACY_INTEGRATION_TEMP_TEST_FILE` removed). After the main sorted pass completes, it re-runs `type_conversion.test`, `pushdown.test`, and `write.test` under both `env -u NLS_LANG` and `env NLS_LANG=POLISH_POLAND.EE8MSWIN1250` against the same container without mutating the parent shell environment.
 
 ## 4. Canonical Test Commands
 
@@ -138,8 +138,3 @@ Integration testing is orchestrated by `scripts/test_integration.sh`[^test-scrip
 | `./build/release/test/unittest "test/unit_tests/<file>.test"` | None | Focused single-file unit test execution for rapid TDD loops. |
 | `make integration` | Docker / Podman + OCI Basic runtime | Compiles release build, installs Instant Client Basic on Linux, launches containerized Oracle Free 23ai, and runs all 22 integration test files[^makefile][^test-script]. |
 | `SKIP_BUILD=1 make integration` | Docker / Podman + OCI Basic runtime | Runs integration tests reusing an existing release binary[^test-script]. |
-
-[^makefile]: `Makefile` — `test-unit` and `integration` Makefile targets.
-[^test-script]: `scripts/test_integration.sh` — Containerized Oracle Free 23ai integration test runner script.
-[^unit-surface]: `test/unit_tests/test_public_surface.test` — Offline unit test verifying registered functions, settings, and secret types.
-[^init-sql]: `test/integration_tests/init_sql/01_setup.sql` — Containerized Oracle `FREEPDB1` test user and fixture initialization.

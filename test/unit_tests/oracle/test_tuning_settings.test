@@ -274,3 +274,97 @@ ATTACH 'dummy/dummy@//localhost:1521/dummy' AS num_ok (TYPE oracle, number_as 'D
 
 statement ok
 SET oracle_number_as = 'DOUBLE';
+
+# Offline lock-free atomic debug stats reset, zeroed counters, and error handling
+statement ok
+SELECT oracle_debug_reset_stats();
+
+query IIIIIIIIIII
+SELECT
+    oracle_debug_counter('fetch_calls')::BIGINT,
+    oracle_debug_counter('max_rows_per_fetch')::BIGINT,
+    oracle_debug_counter('scan_buffer_bytes')::BIGINT,
+    oracle_debug_counter('write_execute_calls')::BIGINT,
+    oracle_debug_counter('max_write_iters')::BIGINT,
+    oracle_debug_counter('write_buffer_bytes')::BIGINT,
+    oracle_debug_counter('effective_array_size')::BIGINT,
+    oracle_debug_counter('effective_prefetch_rows')::BIGINT,
+    oracle_debug_counter('effective_prefetch_memory')::BIGINT,
+    oracle_debug_counter('effective_connection_limit')::BIGINT,
+    oracle_debug_counter('effective_metadata_result_limit')::BIGINT;
+----
+0	0	0	0	0	0	0	0	0	0	0
+
+query T
+SELECT oracle_debug_last_query();
+----
+(empty)
+
+statement error
+SELECT oracle_debug_counter('nonexistent_counter');
+----
+Invalid Input Error
+
+# Offline OptimizerExtension safety smoke tests on non-Oracle local DuckDB plans
+query I
+SELECT i FROM range(1, 21) t(i) LIMIT 5 OFFSET 2;
+----
+3
+4
+5
+6
+7
+
+query I
+SELECT i FROM range(1, 21) t(i) ORDER BY i DESC NULLS LAST LIMIT 3;
+----
+20
+19
+18
+
+query III
+SELECT COUNT(*), MIN(i), MAX(i) FROM range(1, 21) t(i);
+----
+20	1	20
+
+query IIII
+SELECT i % 3 AS bucket, COUNT(*), MIN(i), MAX(i)
+FROM range(1, 21) t(i)
+GROUP BY i % 3
+ORDER BY bucket;
+----
+0	6	3	18
+1	7	1	19
+2	7	2	20
+
+query I
+SELECT DISTINCT i % 4 AS mod4
+FROM range(1, 21) t(i)
+ORDER BY mod4;
+----
+0
+1
+2
+3
+
+query I
+SELECT i FROM range(1, 21) t(i) WHERE i = 1 OR i = 20 ORDER BY i;
+----
+1
+20
+
+query II
+SELECT COUNT(*), MIN(i) FROM range(1, 21) t(i) WHERE i NOT IN (1, 2);
+----
+18	3
+
+query II
+SELECT a.i, b.i * 10
+FROM range(1, 21) a(i)
+INNER JOIN range(1, 5) b(i) ON a.i = b.i
+ORDER BY a.i;
+----
+1	10
+2	20
+3	30
+4	40

@@ -27,11 +27,11 @@ readonly DB_USER="duckdb_test"
 readonly DB_USER_PWD="duckdb_test"
 readonly SETUP_DIR="$(pwd)/test/integration_tests/init_sql"
 readonly INTEGRATION_TEMP_TEST_FILE="test/integration_temp.test"
-readonly LEGACY_INTEGRATION_TEMP_TEST_FILE="test/unit_tests/test_integration_temp.test"
 
 # Flags
 CLEANUP_ENABLED=1
 SHOW_LOGS=0
+INIT_STAGE_DIR=""
 # Per-test timeout (seconds) to avoid indefinite hangs when something goes wrong
 : "${INTEGRATION_TEST_TIMEOUT:=120}"
 
@@ -138,7 +138,10 @@ get_free_port() {
 cleanup() {
   local exit_code=$?
 
-  rm -f "${INTEGRATION_TEMP_TEST_FILE}" "${LEGACY_INTEGRATION_TEMP_TEST_FILE}"
+  rm -f "${INTEGRATION_TEMP_TEST_FILE}"
+  if [[ -n "${INIT_STAGE_DIR}" && -d "${INIT_STAGE_DIR}" ]]; then
+    rm -rf "${INIT_STAGE_DIR}"
+  fi
 
   if [[ "$CLEANUP_ENABLED" -eq 0 ]]; then
     echo ""
@@ -204,6 +207,43 @@ wait_for_db() {
 }
 
 #######################################
+# Render connection placeholders and execute a single integration test file.
+# Arguments:
+#   Test file path
+#   Optional NLS_LANG mode: "inherit" (default), "unset", or explicit locale
+#######################################
+run_integration_test_file() {
+  local test_file="$1"
+  local nls_lang_mode="${2:-inherit}"
+
+  echo "Running test: ${test_file} (NLS_LANG=${nls_lang_mode})"
+
+  python3 -c '
+import os, pathlib, sys
+src, dst = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2])
+content = src.read_text(encoding="utf-8")
+for var in ("ORACLE_HOST", "ORACLE_PORT", "ORACLE_SERVICE", "ORACLE_USER", "ORACLE_PASSWORD", "ORACLE_CONNECTION_STRING"):
+    content = content.replace(f"${{{var}}}", os.environ.get(var, ""))
+dst.write_text(content, encoding="utf-8")
+' "${test_file}" "${INTEGRATION_TEMP_TEST_FILE}"
+
+  local cmd=()
+  if [[ "${nls_lang_mode}" == "unset" ]]; then
+    cmd+=(env -u NLS_LANG)
+  elif [[ "${nls_lang_mode}" != "inherit" ]]; then
+    cmd+=(env "NLS_LANG=${nls_lang_mode}")
+  fi
+
+  if command -v timeout >/dev/null 2>&1; then
+    cmd+=(timeout "${INTEGRATION_TEST_TIMEOUT}")
+  fi
+  cmd+=(./build/release/test/unittest "${INTEGRATION_TEMP_TEST_FILE}")
+
+  "${cmd[@]}"
+  rm -f "${INTEGRATION_TEMP_TEST_FILE}"
+}
+
+#######################################
 # Main execution.
 #######################################
 main() {
@@ -223,6 +263,13 @@ main() {
   # Ensure no name conflicts from previous runs
   remove_stale_container
   
+  # Stage init SQL into a world-readable temp dir so container uid 54321 (oracle)
+  # can read /container-entrypoint-initdb.d even when host checkouts use 0750 dirs.
+  INIT_STAGE_DIR="$(mktemp -d "${TMPDIR:-/tmp}/duckdb-oracle-init.XXXXXX")"
+  chmod 0755 "${INIT_STAGE_DIR}"
+  cp -a "${SETUP_DIR}/." "${INIT_STAGE_DIR}/"
+  chmod -R a+rX "${INIT_STAGE_DIR}"
+
   # Start container
   # We map the setup scripts to /container-entrypoint-initdb.d which gvenzl images run on startup
   ${RUNTIME} run -d \
@@ -231,7 +278,7 @@ main() {
     -e ORACLE_PASSWORD="${DB_PASSWORD}" \
     -e APP_USER="${DB_USER}" \
     -e APP_USER_PASSWORD="${DB_USER_PWD}" \
-    -v "${SETUP_DIR}:/container-entrypoint-initdb.d" \
+    -v "${INIT_STAGE_DIR}:/container-entrypoint-initdb.d:ro" \
     "${oracle_image}"
 
   wait_for_db "${CONTAINER_NAME}"
@@ -272,33 +319,28 @@ main() {
     echo "Running integration test suite from ${TEST_DIR}/..."
     # Run tests sequentially in deterministic sorted order to avoid OCI connection/resource exhaustion issues
     while IFS= read -r -d '' test_file; do
-      echo "Running test: ${test_file}"
-      
-      # Create a temporary test file with Oracle connection placeholders replaced via python3
-      python3 -c '
-import os, pathlib, sys
-src, dst = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2])
-content = src.read_text(encoding="utf-8")
-for var in ("ORACLE_HOST", "ORACLE_PORT", "ORACLE_SERVICE", "ORACLE_USER", "ORACLE_PASSWORD", "ORACLE_CONNECTION_STRING"):
-    content = content.replace(f"${{{var}}}", os.environ.get(var, ""))
-dst.write_text(content, encoding="utf-8")
-' "${test_file}" "${INTEGRATION_TEMP_TEST_FILE}"
-      
-      if command -v timeout >/dev/null 2>&1; then
-        timeout "${INTEGRATION_TEST_TIMEOUT}" ./build/release/test/unittest "${INTEGRATION_TEMP_TEST_FILE}"
-      else
-        ./build/release/test/unittest "${INTEGRATION_TEMP_TEST_FILE}"
-      fi
-      
-      rm -f "${INTEGRATION_TEMP_TEST_FILE}"
+      run_integration_test_file "${test_file}" "inherit"
     done < <(find "$TEST_DIR" -name "*.test" -print0 | sort -z)
+
+    # Verify UTF-8 / NCHAR encoding, pushdown, and write fidelity under both unset and single-byte NLS_LANG
+    local encoding_suites=(
+      "test/integration_tests/oracle/type_conversion.test"
+      "test/integration_tests/oracle/pushdown.test"
+      "test/integration_tests/oracle/write.test"
+    )
+    for nls_mode in "unset" "POLISH_POLAND.EE8MSWIN1250"; do
+      echo "Running dual NLS_LANG encoding verification (NLS_LANG=${nls_mode})..."
+      for encoding_test in "${encoding_suites[@]}"; do
+        run_integration_test_file "${encoding_test}" "${nls_mode}"
+      done
+    done
     echo "Integration tests completed successfully."
   else
     echo "No integration tests found in test/integration_tests/"
     echo "Creating basic smoke test to verify Oracle connection..."
 
     # Create a minimal smoke test to verify the integration script works
-    cat <<EOF > "${LEGACY_INTEGRATION_TEMP_TEST_FILE}"
+    cat <<EOF > "${INTEGRATION_TEMP_TEST_FILE}"
 # name: test_oracle_integration_smoke
 # description: Basic Oracle integration smoke test
 # group: [oracle_integration]
@@ -312,7 +354,7 @@ SELECT * FROM oracle_query('${ORACLE_CONNECTION_STRING}', 'SELECT 1 FROM DUAL');
 EOF
 
     echo "Executing smoke test..."
-    ./build/release/test/unittest "${LEGACY_INTEGRATION_TEMP_TEST_FILE}"
+    ./build/release/test/unittest "${INTEGRATION_TEMP_TEST_FILE}"
     echo "Smoke test completed successfully."
   fi
 }

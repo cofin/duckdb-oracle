@@ -73,6 +73,39 @@ SELECT * FROM oracle_query('ora', 'SELECT COUNT(*) FROM pool_cache_state');
 ----
 1
 
+query TT
+SELECT * FROM oracle_query('ora', 'SELECT parameter, value FROM nls_session_parameters WHERE parameter IN (''NLS_SORT'', ''NLS_COMP'') ORDER BY parameter');
+----
+NLS_COMP	BINARY
+NLS_SORT	BINARY
+
+statement ok
+SET oracle_call_timeout_ms = 0;
+
+statement ok
+SET oracle_stmt_cache_size = 0;
+
+query I
+SELECT * FROM oracle_query('ora', 'SELECT COUNT(*) FROM pool_cache_state');
+----
+1
+
+statement ok
+SET oracle_call_timeout_ms = 30000;
+
+statement ok
+SET oracle_stmt_cache_size = 20;
+
+query I
+SELECT * FROM oracle_query('ora', 'SELECT COUNT(*) FROM pool_cache_state');
+----
+1
+
+query I
+SELECT * FROM oracle_query('ora', 'SELECT COUNT(*) FROM pool_cache_state');
+----
+1
+
 statement ok
 SELECT oracle_clear_cache();
 
@@ -80,6 +113,26 @@ query I
 SELECT * FROM oracle_query('ora', 'SELECT COUNT(*) FROM pool_cache_state');
 ----
 0
+
+statement ok
+SET oracle_call_timeout_ms = 0;
+
+statement ok
+SET oracle_stmt_cache_size = 0;
+
+statement ok
+SELECT oracle_clear_cache();
+
+query I
+SELECT * FROM oracle_query('ora', 'SELECT 1 FROM dual');
+----
+1
+
+statement ok
+SET oracle_call_timeout_ms = 30000;
+
+statement ok
+SET oracle_stmt_cache_size = 20;
 
 statement ok
 SELECT oracle_debug_reset_stats();
@@ -142,6 +195,67 @@ query I
 SELECT * FROM oracle_query('ora', 'SELECT COUNT(*) FROM pool_cache_state');
 ----
 1
+
+# Zero-RTT read-only connection release under oracle_connection_limit = 1
+statement ok
+SET oracle_connection_cache = true;
+
+statement ok
+SET oracle_connection_limit = 1;
+
+statement ok
+SELECT oracle_clear_cache();
+
+query I
+SELECT oracle_execute('ora', 'INSERT INTO pool_cache_state VALUES (10)');
+----
+<REGEX>:.*1 rows? affected.*
+
+query I
+SELECT * FROM oracle_query('ora', 'SELECT COUNT(*) FROM pool_cache_state');
+----
+1
+
+query I
+SELECT COUNT(*) FROM ora.pool_failed_write;
+----
+0
+
+query I
+SELECT * FROM oracle_query('ora', 'SELECT COUNT(*) FROM pool_cache_state');
+----
+1
+
+query I
+SELECT COUNT(*) FROM ora.pool_failed_write;
+----
+0
+
+query I
+SELECT * FROM oracle_query('ora', 'SELECT COUNT(*) FROM pool_cache_state');
+----
+1
+
+statement error
+INSERT INTO ora.pool_failed_write VALUES (1), (1);
+----
+ORA-00001
+
+query I
+SELECT COUNT(*) FROM ora.pool_failed_write;
+----
+0
+
+statement ok
+INSERT INTO ora.pool_failed_write VALUES (42);
+
+query I
+SELECT COUNT(*) FROM ora.pool_failed_write;
+----
+1
+
+statement ok
+SET oracle_connection_limit = 8;
 
 statement ok
 SELECT oracle_execute('ora', 'DROP TABLE pool_vector_write PURGE');

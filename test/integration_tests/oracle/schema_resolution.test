@@ -229,6 +229,57 @@ SELECT COUNT(*) FROM ora_implicit.schema_test_table2;
 statement ok
 DETACH ora_implicit;
 
+# Test 19: Verify ATTACH current_schema override persists across oracle_clear_cache()
+statement ok
+SET oracle_use_current_schema = true;
+
+statement ok
+SET oracle_lazy_schema_loading = true;
+
+statement ok
+ATTACH '' AS ora_pinned (TYPE oracle, SECRET oracle_schema_test, current_schema 'SYS');
+
+query T
+SELECT schema_name
+FROM duckdb_schemas()
+WHERE database_name = 'ora_pinned'
+ORDER BY schema_name;
+----
+SYS
+main
+
+query I
+SELECT COUNT(*) FROM ora_pinned.dual;
+----
+1
+
+query I
+SELECT oracle_clear_cache();
+----
+<REGEX>:.*cleared.*
+
+query T
+SELECT schema_name
+FROM duckdb_schemas()
+WHERE database_name = 'ora_pinned'
+ORDER BY schema_name;
+----
+SYS
+main
+
+query I
+SELECT COUNT(*) FROM ora_pinned.dual;
+----
+1
+
+statement error
+SELECT COUNT(*) FROM ora_pinned.schema_test_table1;
+----
+schema_test_table1
+
+statement ok
+DETACH ora_pinned;
+
 # Cleanup: Drop test tables
 query I
 SELECT oracle_execute(oracle_test_conn(),

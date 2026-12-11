@@ -13,7 +13,6 @@ The runtime loader searches for `libclntsh.so` (Linux), `libclntsh.dylib` (macOS
 1. `OCI_LIB_DIR` (`$OCI_LIB_DIR/<library>`)
 2. `ORACLE_HOME` (`$ORACLE_HOME/lib/<library>` and `$ORACLE_HOME/<library>`)
 3. System library path (`LD_LIBRARY_PATH` or `ldconfig` on Linux, `DYLD_LIBRARY_PATH` on macOS, `PATH` on Windows)
-4. Common installation directories (`./oracle_sdk/instantclient_*`, `/usr/lib/oracle/*/client64/lib`, `/opt/oracle/instantclient_*`)
 
 ### Supported Oracle Databases
 
