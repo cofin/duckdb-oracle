@@ -1,7 +1,7 @@
 ---
 type: Pattern
 title: "OCI Batch Operations: Array Fetch & Array Bind"
-description: High-throughput batch data transfer patterns between DuckDB vectors and Oracle OCI using array fetching and bulk array binding.
+description: High-throughput batch data transfer patterns between DuckDB vectors and Oracle OCI using native binary array fetching, async prefetch, and bulk array binding.
 x-scope: pattern
 x-domain: oracle
 status: stable
@@ -11,103 +11,118 @@ generated:
   at: 2026-11-07T17:36:00Z
 verified:
   - by: agent:bb-learn
-    at: 2026-12-11T05:25:00Z
-    commit: 293c117
+    at: 2026-12-11T17:48:00Z
+    commit: 4980576
 sources:
   - id: oracle-scan
     resource: repo:src/oracle_scan.cpp::OracleQueryFunction
-    title: Array fetch buffer definition, OCIStmtFetch2 batching, and column-major vector population
+    title: Native binary scan defines, execute-and-fetch, double-buffered async prefetch, and indicator scan
   - id: oracle-write
-    resource: repo:src/storage/oracle_write.cpp::OracleWriteGlobalState::Sink
-    title: Column-wise contiguous array bind buffers and batch OCIStmtExecute
+    resource: repo:src/storage/oracle_write.cpp::OracleWriteGlobalState::SinkFormatted
+    title: Cross-chunk array bind staging, geometric buffer growth, selective rebind, and async write execution
+  - id: oracle-write-finalize
+    resource: repo:src/storage/oracle_write.cpp::OracleWriteFinalize
+    title: Final-batch OCI_COMMIT_ON_SUCCESS commit fusion
   - id: type-conv
     resource: repo:src/oracle_type_conversion.cpp::PopulateOracleOutputColumn
-    title: Column-batch DuckDB vector population with hoisted type dispatch and direct decimal parsing
+    title: Binary scalar memcpy, SQLT_NUM base-100 decimal decode, OCIDateTime, and direct VECTOR list writes
   - id: oracle-conn
     resource: repo:src/oracle_connection.cpp::OracleConnection::QueryWithStringBinds
-    title: 64-row batched OCI metadata queries with SQLT_CHR and SQLCS_NCHAR defines
+    title: 256-row batched OCI metadata queries matching OCI_ATTR_PREFETCH_ROWS = 256
 ---
 
 # OCI Batch Operations: Array Fetch & Array Bind
 
 <!-- truth: start -->
-- Fetch scan rows in blocks (`oracle_array_size`, default `256`, max `STANDARD_VECTOR_SIZE = 2048`) via `OCIStmtFetch2` with `OCI_ATTR_PREFETCH_ROWS` (`oracle_prefetch_rows`, default `1024`), define buffers with `SQLT_CHR` (setting `OCI_ATTR_CHARSET_FORM = SQLCS_NCHAR` before `OCI_ATTR_CHARSET_ID = 873` for national text) or `SQLT_BIN` within the `65535`-byte `FP-OCI-02` cap, populate vectors column-by-column in `PopulateOracleOutputColumn`, and call `output.SetChildCardinality(rows_fetched)`[^oracle-scan][^type-conv].
-- Fetch catalog metadata in `OracleConnection::QueryWithStringBinds` (`src/oracle_connection.cpp`) in `64`-row arrays (`METADATA_FETCH_ROWS = 64`) using `SQLT_CHR` (+ `SQLCS_NCHAR` defines when required) and `OCIDefineArrayOfStruct`[^oracle-conn].
-- Bind write batches in `OracleWriteGlobalState::Sink` (`src/storage/oracle_write.cpp`) using `UnifiedVectorFormat`, contiguous column buffers (`SQLT_INT`, `SQLT_BDOUBLE`, `SQLT_CHR` with `duckdb_fmt::format` for `FLOAT`/`DOUBLE` to `NUMBER` and `+ SQLCS_NCHAR` for national strings, `SQLT_ODT`, `SQLT_BIN`), parallel `sb2` indicators, and `OCIStmtExecute(..., iters = batch_rows, ..., OCI_DEFAULT)`. String and binary write buffers start at `64` bytes and grow up to `65535` bytes (`FP-OCI-02`), and batch failures roll back via `OCITransRollback`[^oracle-write].
+- Scan defines use native binary buffers: `BIGINT` (`SQLT_INT` 8B), `FLOAT` (`SQLT_BFLOAT` 4B), `DOUBLE` (`SQLT_BDOUBLE` 8B), `DATE` (`SQLT_DAT` 7B), `DECIMAL` (`SQLT_NUM` 21B base-100 decode into `int16_t`/`int32_t`/`int64_t`/`hugeint_t`), and `TIMESTAMP`/`TZ`/`LTZ` (`OCIDateTimeArray`). `BLOB`/`RAW` use `SQLT_BIN`, while text, `JSON`, `VECTOR`, `GEOMETRY`, and `oracle_number_as = 'VARCHAR'` use compact `SQLT_CHR` (`+ SQLCS_NCHAR` when needed)[^oracle-scan][^type-conv].
+- Branchless OR-reduction (`ind_mask |= inds[r]`) detects all-valid columns in one pass. It enables single `std::memcpy` for `BIGINT`/`FLOAT`/`DOUBLE`, direct `ListVector::Reserve` child writes for `VECTOR`, and `output.SetChildCardinality(rows_fetched)`[^oracle-scan][^type-conv].
+- Scans fuse execute-and-fetch via `OCIStmtExecute(..., iters = fetch_size, ...)` and record the initial batch in `OracleDebugRecordFetch`. After `full_batches >= 2`, a double-buffered async prefetch thread (`OCI_THREADED`) fetches the next batch concurrently[^oracle-scan].
+- `OracleConnection::QueryWithStringBinds()` (`src/oracle_connection.cpp`) fetches catalog metadata in 256-row batches (`METADATA_FETCH_ROWS = 256`), matching `OCI_ATTR_PREFETCH_ROWS = 256`[^oracle-conn].
+- Write pipelines (`src/storage/oracle_write.cpp`) grow string/binary buffers geometrically (`64B..65535B`) with selective per-column rebind, bind `TIMESTAMP`/`TZ`/`LTZ` via `OCIDateTimeArray`, and accumulate across chunks up to `max_batch_size`[^oracle-write].
+- `OracleWriteFinalize` fuses the final staged batch with `OCI_COMMIT_ON_SUCCESS`, and multi-batch writes activate async double-buffered execution once `submitted_batches >= 2`[^oracle-write][^oracle-write-finalize].
 - Anti-Pattern: Row-by-row `OCIStmtFetch2(..., 1, ...)` or per-row `col_vec.GetValue(row_idx)` in write sinks.
   - Reason: Incurs one SQL*Net round-trip or `duckdb::Value` heap allocation per row, degrading throughput by 10x–100x[^oracle-scan][^oracle-write].
 <!-- truth: end -->
 
-Sequential, single-row round-trips over SQL*Net introduce high network latency. High-throughput data movement batches transfers at the OCI transport layer, aligned with DuckDB's vectorized execution model[^oracle-scan][^oracle-write].
+Sequential, single-row round-trips over SQL*Net introduce high network latency. High-throughput transfers batch data at the OCI transport layer to match DuckDB's vectorized execution model[^oracle-scan][^oracle-write].
 
-## 1. High-Throughput Array Fetching
+## 1. High-Throughput Binary Array Fetching
 
-In `src/oracle_scan.cpp`, DuckDB fetches rows in blocks rather than row-by-row[^oracle-scan]:
+In `src/oracle_scan.cpp`, DuckDB defines native binary buffers per column, fuses execute-and-fetch on the first batch, and overlaps network fetches with vector conversion[^oracle-scan]:
 
 ```cpp
-// 1. Configure prefetch and timeout attributes on the cached statement before execute
+// 1. Configure prefetch and timeout attributes on the cached statement
 ub4 prefetch_rows = static_cast<ub4>(OracleEffectivePrefetchRows(settings)); // Default: 1024
 CheckOCIError(OCIAttrSet(stmt.get(), OCI_HTYPE_STMT, &prefetch_rows, 0,
                          OCI_ATTR_PREFETCH_ROWS, errhp),
               errhp, "Failed to set OCI prefetch rows");
 
-ub4 call_timeout_ms = static_cast<ub4>(settings.call_timeout_ms); // Default: 30000 ms
-CheckOCIOptionalAttributeORA24315(
-    OCIAttrSet(stmt.get(), OCI_HTYPE_STMT, &call_timeout_ms, 0,
-               OCI_ATTR_CALL_TIMEOUT, errhp),
-    errhp, "Failed to set OCI statement call timeout");
-
-// 2. Define output column buffers as contiguous arrays (SQLT_CHR or SQLT_BIN)
-for (idx_t col = 0; col < column_count; col++) {
-    OCIDefineByPos(stmt.get(), &defnp, errhp, col + 1,
-                   column_buffers[col].data(), buffer_size,
-                   sqlt_type /* SQLT_CHR or SQLT_BIN */, indicator_array.data(),
-                   return_lens.data(), nullptr, OCI_DEFAULT);
-    if (sqlt_type == SQLT_CHR && charset_form == SQLCS_NCHAR) {
-        ApplyNCharDefineAttributes(defnp, errhp); // SQLCS_NCHAR before CHARSET_ID=873
-    }
-    OCIDefineArrayOfStruct(defnp, errhp, buffer_size, sizeof(sb2), sizeof(ub2), 0);
+// 2. Define native binary or compact text output buffers per projected column
+//    SQLT_INT (8B), SQLT_BFLOAT (4B), SQLT_BDOUBLE (8B), SQLT_DAT (7B),
+//    SQLT_NUM (21B), OCIDateTimeArray (TIMESTAMP/TZ/LTZ), SQLT_BIN, or SQLT_CHR
+OCIDefineByPos(stmt.get(), &defnp, errhp, col + 1, value_ptr, element_size,
+               plan.define_type, indicator_array.data(), return_lens.data(),
+               nullptr, OCI_DEFAULT);
+if (plan.define_type == SQLT_CHR && plan.charset_form == SQLCS_NCHAR) {
+    ApplyNCharDefineAttributes(defnp, errhp); // SQLCS_NCHAR before CHARSET_ID=873
 }
+OCIDefineArrayOfStruct(defnp, errhp, element_size, sizeof(sb2), sizeof(ub2), 0);
 
-// 3. Fetch an entire batch into client buffers in one syscall
-sword status = OCIStmtFetch2(stmt.get(), errhp, array_size, OCI_FETCH_NEXT, 0, OCI_DEFAULT);
+// 3. Direct execute-and-fetch on first batch (iters = fetch_size)
+sword status = OCIStmtExecute(svchp, stmt.get(), errhp, fetch_size, 0,
+                              nullptr, nullptr, OCI_DEFAULT);
+OracleDebugRecordFetch(rows_fetched);
+
+// 4. Subsequent batches use OCIStmtFetch2; after full_batches >= 2, an async
+//    prefetch worker (OCI_THREADED + dedicated OCIHandlePtr<OCIError>) fills
+//    the alternate double buffer while the main thread converts the current batch
 ```
 
-### Tuning Prefetch, Array Sizing & Timeouts
+### Native Binary Scan Defines & Direct Vector Population
 
-- **`oracle_prefetch_rows`** (default: `1024`): Controls how many rows the Oracle client library requests ahead from the server cache into the local SQL*Net receive buffer. (Connection session initialization sets `OCI_ATTR_PREFETCH_ROWS = 256` on the setup statement.)
-- **`oracle_prefetch_memory`** (default: `0` = automatic): Bounded memory budget for prefetch buffers in bytes (up to 1 GiB).
-- **`oracle_array_size`** (default: `256`): Number of rows fetched per `OCIStmtFetch2` invocation directly into the C++ application arrays (`<= STANDARD_VECTOR_SIZE = 2048`).
+- **Fixed-Width Binary Scalars**: `BIGINT` uses `SQLT_INT` (8B), `FLOAT` uses `SQLT_BFLOAT` (4B), and `DOUBLE` uses `SQLT_BDOUBLE` (8B)[^oracle-scan].
+- **Binary `DATE` & `DECIMAL`**: `DATE` uses 7-byte `SQLT_DAT` decoded directly to `timestamp_t` without text parsing. `DECIMAL` uses 21-byte `SQLT_NUM` with pure-C++ base-100 decoding (`DecodeOracleBinaryNumber`) directly into `int16_t`, `int32_t`, `int64_t`, or `hugeint_t`[^type-conv].
+- **Descriptor Arrays for `TIMESTAMP*`**: `TIMESTAMP`, `TIMESTAMP WITH TIME ZONE`, and `TIMESTAMP WITH LOCAL TIME ZONE` bind pre-allocated `OCIDateTimeArray` handles (`SQLT_TIMESTAMP`, `SQLT_TIMESTAMP_TZ`, `SQLT_TIMESTAMP_LTZ`) decoded via `OCIDateTimeGetDate`, `OCIDateTimeGetTime`, and `OCIDateTimeGetTimeZoneOffset`[^oracle-scan][^type-conv].
+- **Binary & Compact Text Columns**: `BLOB` and `RAW` define `SQLT_BIN` (preserving exact bytes including trailing `0x00`). Text, `JSON`, `VECTOR`, `GEOMETRY`, and `oracle_number_as = 'VARCHAR'` define compact `SQLT_CHR` (`+ SQLCS_NCHAR` and `CHARSET_ID = 873` for national text) within the `65535`-byte `FP-OCI-02` cap[^oracle-scan][^type-conv].
+- **Branchless Indicator Reduction & Fast Copies**: Each batch runs a branchless OR-reduction (`ind_mask |= inds[r]`) across indicators before checking for truncation (`ind == -2 || ind > 0`). When `ind_mask == 0`, `PopulateBinaryScalarColumn` copies `BIGINT`, `FLOAT`, and `DOUBLE` columns in one `std::memcpy`[^oracle-scan][^type-conv].
+- **Direct `VECTOR` List Writes**: `PopulateVectorListColumn` parses serialized `VECTOR` elements directly into `ListVector::Reserve` child buffers with `std::memcpy`, avoiding per-element `duckdb::Value` allocations. Every scan chunk finishes with `output.SetChildCardinality(rows_fetched)`[^oracle-scan][^type-conv].
+- **Direct Execute-and-Fetch & Async Prefetch**: The initial `OCIStmtExecute(..., iters = fetch_size, ...)` saves a round-trip and records its rows via `OracleDebugRecordFetch`. Once `full_batches >= 2` and `fetch_status != OCI_NO_DATA`, `OracleScanStreamState` decodes `OCIDateTime` columns first and dispatches `OCIStmtFetch2` into the alternate buffer on a background thread (`OCI_THREADED`)[^oracle-scan].
+
+### Tuning Prefetch, Array Sizing & Metadata Queries
+
+- **`oracle_prefetch_rows`** (default: `1024`): Controls rows requested ahead from the Oracle server cache into the local SQL*Net receive buffer.
+- **`oracle_prefetch_memory`** (default: `0` = automatic): Memory budget for prefetch buffers in bytes (up to 1 GiB).
+- **`oracle_array_size`** (default: `256`): Rows fetched per execute or `OCIStmtFetch2` call (`<= STANDARD_VECTOR_SIZE = 2048`).
 - **`oracle_call_timeout_ms`** (default: `30000`): Per-round-trip OCI call timeout in milliseconds (`0` disables timeout, max `3,600,000`).
 - **`oracle_stmt_cache_size`** (default: `20`): Per-session OCI prepared statement cache capacity (`0` disables caching, max `1024`).
-- **Column-Batch Vector Population (`PopulateOracleOutputColumn`)**: `OracleQueryFunction` (`src/oracle_scan.cpp`) calls `PopulateOracleOutputColumn` (`src/oracle_type_conversion.cpp`) once per projected column, hoisting `target_type.id()` dispatch outside the row loop. It parses `DECIMAL` columns directly into flat vectors via `TryDecimalStringCast`, reads `SQLT_CHR` and `SQLT_BIN` cells with exact `return_lens` via `RawSlice` (preserving trailing `0x00` bytes on `SQLT_BIN`), and synchronizes vector sizes via `output.SetChildCardinality(rows_fetched)`[^oracle-scan][^type-conv].
-- **64-Row Metadata Batch Fetching**: `OracleConnection::QueryWithStringBinds` (`src/oracle_connection.cpp`) executes catalog dictionary queries in `64`-row batches (`METADATA_FETCH_ROWS = 64`) with `SQLT_CHR` defines (`+ SQLCS_NCHAR` and `OCI_ATTR_CHARSET_ID = 873` for national columns) and `OCIDefineArrayOfStruct`, eliminating single-row fetch round-trips during schema discovery[^oracle-conn].
+- **256-Row Metadata Batch Fetching**: `OracleConnection::QueryWithStringBinds()` (`src/oracle_connection.cpp`) fetches catalog dictionary queries in 256-row arrays (`METADATA_FETCH_ROWS = 256`), matching `OCI_ATTR_PREFETCH_ROWS = 256`, with `SQLT_CHR` (+ `SQLCS_NCHAR` and `CHARSET_ID = 873` when required) and `OCIDefineArrayOfStruct`[^oracle-conn].
 
 ## 2. Bulk Array Binding for Writes (Sink Pattern)
 
-During `INSERT INTO ora.table SELECT ...`, DuckDB pushes data through `PhysicalOracleInsert` into `src/storage/oracle_insert.cpp` and `src/storage/oracle_write.cpp`[^oracle-write]:
+During `INSERT INTO ora.table SELECT ...`, `PhysicalOracleInsert` formats chunks locally via `OracleWritePrepareChunk` and stages them into `OracleWriteGlobalState::SinkFormatted` (`src/storage/oracle_write.cpp`)[^oracle-write]:
 
 ```
-DuckDB DataChunk (Vector of Rows, up to 2048)
+DuckDB DataChunk (Formatted Locally via UnifiedVectorFormat)
        |
-       v  (Transposed Column-Wise into Contiguous Buffers)
-+-------------------------------------------------------------------+
-| Col 0: int64_t values[2048]          indicators: sb2 ind[2048]    |
-| Col 1: char str_values[2048][64..65535]  ind: sb2[2048] len: ub2  |
-| Col 2: OCIDate date_values[2048]     indicators: sb2 ind[2048]    |
-+-------------------------------------------------------------------+
+       v  (Accumulated Across Chunks up to max_batch_size in Double Buffer)
++------------------------------------------------------------------------+
+| Col 0: int64_t values[max_batch_size]          ind: sb2[]              |
+| Col 1: char str_values[max_batch_size][64..65535]  ind: sb2[] len: ub2 |
+| Col 2: OCIDate / OCIDateTimeArray              ind: sb2[]              |
++------------------------------------------------------------------------+
        |
-       v  (Bound with OCIBindByPos: SQLT_INT, SQLT_CHR [+ SQLCS_NCHAR], SQLT_BIN, SQLT_BDOUBLE, SQLT_ODT)
-OCIBindByPos(stmt, &bindhp, errhp, 1, values, sizeof(int64_t),
-             SQLT_INT, ind, lengths, nullptr, 0, nullptr, OCI_DEFAULT);
+       v  (Selective OCIBindByPos + OCIBindArrayOfStruct on growth/buffer switch)
+OCIBindByPos(stmt, &bindhp, errhp, col + 1, value_ptr, element_size,
+             SQLT_INT | SQLT_BDOUBLE | SQLT_ODT | SQLT_TIMESTAMP* | SQLT_BIN | SQLT_CHR, ...)
        |
-       v  (Executed with iters = current_batch_rows)
-OCIStmtExecute(svchp, stmt, errhp, iters /* current_batch_rows */, 0,
-               nullptr, nullptr, OCI_DEFAULT);
+       v  (Async execute when submitted_batches >= 2; final batch uses OCI_COMMIT_ON_SUCCESS)
+OCIStmtExecute(svchp, stmt, errhp, iters /* staged_rows */, 0,
+               nullptr, nullptr, execute_mode /* OCI_DEFAULT or OCI_COMMIT_ON_SUCCESS */);
 ```
 
 ### Column-Wise Array Binding Invariants
 
-1. **Contiguous Storage, Dynamic Growth & `FP-OCI-02`**: Column buffers are contiguous across all rows in the batch. String (`SQLT_CHR`, setting `OCI_ATTR_CHARSET_FORM = SQLCS_NCHAR` before `OCI_ATTR_CHARSET_ID = 873` for national columns) and binary (`SQLT_BIN`) buffers start at `64` bytes via `OracleWriteInitialBufferSize` (down from the earlier `4096`-byte floor). They grow and rebind on demand up to the `65535`-byte `FP-OCI-02` cap (`NumericLimits<ub2>::Maximum()`). `DATE` columns bind via 7-byte `OCIDate` (`SQLT_ODT`) structs, and `FLOAT`/`DOUBLE` writes targeting non-binary `NUMBER`/`FLOAT` columns bind as shortest decimal text (`SQLT_CHR` via `duckdb_fmt::format`)[^oracle-write].
-2. **Indicator Parallelism**: Each column buffer requires an `sb2` indicator array (and `ub2` length array for exact `SQLT_CHR`/`SQLT_BIN` byte lengths) of equal length. For every row `i`, `indicators[i] = 0` when valid and `-1` when `NULL`.
-3. **Execution Iterations (`iters`) & Rollback**: In `OCIStmtExecute`, pass `iters = current_batch_rows` with `OCI_DEFAULT`. Oracle processes all `N` rows in a single batch round-trip, and `OracleWriteGlobalState` rolls back the active transaction via `OCITransRollback` if any batch execution fails before `Finalize` commits[^oracle-write].
+1. **Geometric Buffer Growth & Selective Rebind**: Variable-width `SQLT_CHR` (`+ SQLCS_NCHAR` and `CHARSET_ID = 873` for national text) and `SQLT_BIN` buffers start at 64 bytes (`OracleWriteInitialBufferSize`). They grow geometrically (`max(old * 2, aligned)`) up to the 65535-byte `FP-OCI-02` cap and rebind (`needs_rebind`) only the columns that resized or when switching double buffers[^oracle-write].
+2. **Binary Temporal & Decimal Write Rules**: `DATE` binds via 7-byte `OCIDate` (`SQLT_ODT`), while `TIMESTAMP`, `TIMESTAMP WITH TIME ZONE`, and `TIMESTAMP WITH LOCAL TIME ZONE` bind pre-allocated `OCIDateTimeArray` handles populated with `OCIDateTimeConstruct`. `FLOAT`/`DOUBLE` writes targeting `NUMBER`/`FLOAT` bind shortest decimal text (`SQLT_CHR` via `duckdb_fmt::format_to`), while `BINARY_FLOAT`/`BINARY_DOUBLE` bind `SQLT_BDOUBLE`[^oracle-write].
+3. **Cross-Chunk Accumulation & Final-Batch Commit Fusion**: `SinkFormatted` accumulates rows across multiple DuckDB chunks up to `max_batch_size` before flushing. On `Finalize`, `OracleWriteFinalize` (`FinalizeAndCommit()`) executes the remaining staged rows with `OCI_COMMIT_ON_SUCCESS`, eliminating an extra `OCITransCommit` round-trip[^oracle-write][^oracle-write-finalize].
+4. **Async Multi-Batch Execution & Rollback**: Once `submitted_batches >= 2` (two or more write batches), non-final flushes execute `OCIStmtExecute` on a background worker thread with a dedicated `OCIHandlePtr<OCIError>` (`worker_errhp`) while the main thread stages the alternate buffer. Any error or destructor teardown joins the worker thread first and rolls back uncommitted work via `OCITransRollback`[^oracle-write].

@@ -31,6 +31,7 @@ readonly INTEGRATION_TEMP_TEST_FILE="test/integration_temp.test"
 # Flags
 CLEANUP_ENABLED=1
 SHOW_LOGS=0
+INIT_STAGE_DIR=""
 # Per-test timeout (seconds) to avoid indefinite hangs when something goes wrong
 : "${INTEGRATION_TEST_TIMEOUT:=120}"
 
@@ -138,6 +139,9 @@ cleanup() {
   local exit_code=$?
 
   rm -f "${INTEGRATION_TEMP_TEST_FILE}"
+  if [[ -n "${INIT_STAGE_DIR}" && -d "${INIT_STAGE_DIR}" ]]; then
+    rm -rf "${INIT_STAGE_DIR}"
+  fi
 
   if [[ "$CLEANUP_ENABLED" -eq 0 ]]; then
     echo ""
@@ -259,6 +263,13 @@ main() {
   # Ensure no name conflicts from previous runs
   remove_stale_container
   
+  # Stage init SQL into a world-readable temp dir so container uid 54321 (oracle)
+  # can read /container-entrypoint-initdb.d even when host checkouts use 0750 dirs.
+  INIT_STAGE_DIR="$(mktemp -d "${TMPDIR:-/tmp}/duckdb-oracle-init.XXXXXX")"
+  chmod 0755 "${INIT_STAGE_DIR}"
+  cp -a "${SETUP_DIR}/." "${INIT_STAGE_DIR}/"
+  chmod -R a+rX "${INIT_STAGE_DIR}"
+
   # Start container
   # We map the setup scripts to /container-entrypoint-initdb.d which gvenzl images run on startup
   ${RUNTIME} run -d \
@@ -267,7 +278,7 @@ main() {
     -e ORACLE_PASSWORD="${DB_PASSWORD}" \
     -e APP_USER="${DB_USER}" \
     -e APP_USER_PASSWORD="${DB_USER_PWD}" \
-    -v "${SETUP_DIR}:/container-entrypoint-initdb.d" \
+    -v "${INIT_STAGE_DIR}:/container-entrypoint-initdb.d:ro" \
     "${oracle_image}"
 
   wait_for_db "${CONTAINER_NAME}"

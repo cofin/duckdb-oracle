@@ -1,111 +1,111 @@
 ---
 type: Pattern
-title: DuckDB Filter & Projection Pushdown Optimization
-description: Translating DuckDB complex filter expressions and column projections into Oracle SQL WHERE clauses and projection lists.
+title: DuckDB Filter, Dynamic Semi-Join, Operator & Projection Pushdown
+description: Translating DuckDB complex filters, dynamic HashJoin filters, column projections, and LIMIT/TopN/AGGREGATE/DISTINCT operators into Oracle SQL.
 x-scope: pattern
 x-domain: duckdb
 status: stable
-tags: [duckdb, pushdown, complex-filter, query-optimization, sql-generation]
+tags: [duckdb, pushdown, complex-filter, dynamic-filter, optimizer-extension, sql-generation]
 generated:
   by: flow/0.27.0
   at: 2026-11-07T17:36:00Z
 verified:
   - by: agent:bb-learn
-    at: 2026-12-11T05:16:06Z
-    commit: 293c117
+    at: 2026-12-11T17:55:00Z
+    commit: 4980576
 sources:
   - id: oracle-scan
-    resource: repo:src/oracle_scan.cpp::BuildOutputColumnMapping
-    title: Projection pushdown and column pruning in OracleInitGlobal
+    resource: repo:src/oracle_scan.cpp::OracleInitGlobal
+    title: Projection pushdown, dynamic filter extraction, fallback ExpressionExecutor, and prefetch capping
   - id: pushdown-complex
     resource: repo:src/oracle_pushdown.cpp::OraclePushdownComplexFilter
-    title: Complex filter pushdown extraction and residual expression preservation
+    title: Complex predicate pushdown including recursive OR, NOT IN, and statistics deferral
+  - id: pushdown-dynamic
+    resource: repo:src/oracle_pushdown.cpp::TryExtractOracleDynamicFilters
+    title: Runtime dynamic HashJoin filter extraction for Oracle WHERE pushdown
   - id: pushdown-const
     resource: repo:src/oracle_pushdown.cpp::ConstantToSQL
-    title: Constant SQL formatting, empty-string guard, and NVARCHAR2 N-literal emission
+    title: Constant SQL formatting, empty-string guard, UTC TIMESTAMP_TZ, and NVARCHAR2 literals
+  - id: optimizer-ext
+    resource: repo:src/oracle_optimizer.cpp::RegisterOracleOptimizerExtension
+    title: OptimizerExtension static table_filter lifting and LIMIT/TopN/AGGREGATE/DISTINCT rewrites
 ---
 
-# DuckDB Filter & Projection Pushdown Optimization
+# DuckDB Filter, Dynamic Semi-Join, Operator & Projection Pushdown
 
 <!-- truth: start -->
-- Defer Oracle `SELECT` query generation and statement preparation via `PrepareOCIStatement` (`OCIStmtPrepare2`) to `OracleInitGlobal` (`src/oracle_scan.cpp`), using `projection_pushdown = true` and `BuildOutputColumnMapping(input.column_ids, input.projection_ids, ...)` so unused columns are omitted from the `SELECT` list and `OCIDefineByPos` buffers[^oracle-scan].
-- Set `filter_pushdown = false` and route all `WHERE` predicates through `pushdown_complex_filter = OraclePushdownComplexFilter` (`src/oracle_pushdown.cpp`), which runs `TryExtractComparison`, `TryExtractBetween`, `TryExtractIsNull`, `TryExtractIn`, and `TryExtractLike` (`~~`, `like_escape`, `prefix`, `suffix`, `contains`) and leaves unsupported expressions in `plan.residual_expressions` for DuckDB local evaluation[^pushdown-complex].
-- Never push empty string literals (`''`) into Oracle `WHERE` clauses (`ConstantToSQL` and `TryExtractLike` in `src/oracle_pushdown.cpp`), because Oracle treats `''` as `NULL` (`UNKNOWN` in comparisons) whereas DuckDB treats `''` as a non-null zero-length string[^pushdown-const].
-- Emit `N'...'` for pure ASCII and `UNISTR('...')` (UTF-16 code units with surrogate pairs for `> U+FFFF`) for non-ASCII national character literals (`NVARCHAR2`, `NCHAR`, `NATIONAL CHAR`, `NATIONAL CHARACTER`) in `ConstantToSQL` and `TryExtractLike`, backed by `NLS_SORT = 'BINARY' NLS_COMP = 'BINARY'` at session initialization so Oracle predicates preserve all Unicode planes on both `AL32UTF8` and single-byte databases and match DuckDB UTF-8 binary ordering[^pushdown-const].
+- Attached table scans and `oracle_scan` enable `projection_pushdown = true`, `filter_pushdown = true`, `filter_prune = false`, `supports_pushdown_type = OracleSupportsPushdownType`, `pushdown_complex_filter = OraclePushdownComplexFilter`, and `TableFunctionInitialization::INITIALIZE_ON_EXECUTE`[^oracle-scan][^pushdown-complex].
+- `RegisterOracleOptimizerExtension` lifts residual static `LogicalGet::table_filters` back into `LogicalFilter` while preserving `dynamic_filters` for runtime extraction. A fallback `ExpressionExecutor` in `OracleInitGlobal` evaluates any remaining static table filters when `OptimizerType::EXTENSION` is disabled[^optimizer-ext][^oracle-scan].
+- `OracleInitGlobal` calls `TryExtractOracleDynamicFilters` at execution start to push HashJoin semi-join bounds (`>=`, `<=`, `>`, `<`, `=`, `IN <= 1000`) into Oracle `WHERE` clauses while DuckDB's HashJoin still verifies exact matches[^oracle-scan][^pushdown-dynamic].
+- `OracleOptimizerExtension` rewrites `LogicalLimit` (`OFFSET m ROWS FETCH NEXT n ROWS ONLY` with capped `OCI_ATTR_PREFETCH_ROWS`), safe `LogicalTopN` (explicit `NULLS FIRST`/`NULLS LAST`), exact ungrouped/grouped `COUNT(*)`/`COUNT(col)`/`MIN`/`MAX`, and `LogicalDistinct` over direct Oracle scans[^optimizer-ext].
+- `OraclePushdownComplexFilter` supports recursive `CONJUNCTION_OR` (every branch translatable with the `''` empty-string guard preserved), NULL-safe `COMPARE_NOT_IN`, `IN <= 1000`, UTC `TIMESTAMP_TZ` (`+00:00`) literals, and `NVARCHAR2` `N'...'` / `UNISTR('...')` literals[^pushdown-complex][^pushdown-const].
 <!-- truth: end -->
 
-DuckDB Oracle implements both **Projection Pushdown** and **Filter Pushdown** across `src/oracle_scan.cpp` and `src/oracle_pushdown.cpp` so only referenced columns and matching rows cross the network[^oracle-scan][^pushdown-complex].
+DuckDB Oracle combines projection pushdown, static complex predicate pushdown, runtime dynamic semi-join pushdown, and `OptimizerExtension` operator rewrites across `src/oracle_scan.cpp`, `src/oracle_pushdown.cpp`, and `src/oracle_optimizer.cpp`[^oracle-scan][^pushdown-complex][^optimizer-ext].
 
-## 1. Projection Pushdown & Column Pruning (`OracleInitGlobal`)
+## 1. TableFunction Flags & Projection Pushdown (`OracleInitGlobal`)
 
-When a query requests a subset of columns (`SELECT colA FROM ora.table WHERE colB = 10`), DuckDB passes `input.column_ids` and `input.projection_ids` to `OracleInitGlobal` (`src/oracle_scan.cpp`) under `projection_pushdown = true`[^oracle-scan]:
+Attached catalog scans (`OracleTableEntry::GetScanFunction`) and `oracle_scan` configure `filter_pushdown = true`, `filter_prune = false`, `supports_pushdown_type = OracleSupportsPushdownType`, `pushdown_complex_filter = OraclePushdownComplexFilter`, `projection_pushdown = true`, and `TableFunctionInitialization::INITIALIZE_ON_EXECUTE`[^oracle-scan][^pushdown-complex]. Raw `oracle_query` keeps `filter_pushdown = false` because arbitrary SQL subqueries do not accept table filters or optimizer rewrites.
 
-```cpp
-// In OracleInitGlobal: map projected output columns back to active bind columns
-state->column_mapping = BuildOutputColumnMapping(input.column_ids, input.projection_ids, bind.column_names.size());
-```
+- **Column Pruning**: `OracleInitGlobal` runs `BuildOutputColumnMapping(input.column_ids, input.projection_ids, bind.column_names.size())` so unreferenced columns stay out of the Oracle `SELECT` list and `OCIDefineByPos` buffers[^oracle-scan].
+- **Duplicate Column Guard**: Raw `oracle_query` scans with duplicate output names disable column pruning (`cannot_prune_query_columns`) and filter pushdown to prevent ambiguous outer references[^oracle-scan][^pushdown-complex].
+- **Deferred Statement Prepare**: Final SQL assembly (`BuildOracleScanQuery`) and `PrepareOCIStatement` (`OCIStmtPrepare2`) run in `OracleInitGlobal` (or per parallel split) after optimizer rewrites and dynamic filter extraction finish[^oracle-scan].
 
-- When `input.projection_ids` is populated, `BuildOutputColumnMapping` maps each output vector column (`0..projection_ids.size()-1`) to `input.column_ids[input.projection_ids[i]]`.
-- Unreferenced columns are excluded from `state->active_bind_cols`, omitting them from both the generated Oracle `SELECT` list and OCI `OCIDefineByPos` buffer allocations.
-- Raw `oracle_query` scans with duplicate output column names disable column pruning (`cannot_prune_query_columns`) to avoid ambiguous outer projections.
-- Final SQL query construction and statement preparation via `PrepareOCIStatement` (`OCIStmtPrepare2`) are deferred to `OracleInitGlobal` after the optimizer finishes projection and `OraclePushdownComplexFilter`[^oracle-scan].
+## 2. Static Filter Lifting & Dynamic Semi-Join Pushdown
 
-## 2. Complex Filter Pushdown (`OraclePushdownComplexFilter`)
+Enabling `filter_pushdown = true` with `filter_prune = false` and `INITIALIZE_ON_EXECUTE` allows DuckDB's join planner to attach runtime `dynamic_filters` to Oracle scans while keeping filter evaluation exact[^oracle-scan][^optimizer-ext]:
 
-`oracle_scan`, `oracle_query`, and `OracleTableEntry::GetScanFunction` set `filter_pushdown = false` and register `pushdown_complex_filter = OraclePushdownComplexFilter` (`src/oracle_pushdown.cpp`)[^pushdown-complex]:
+1. **Static `table_filters` Lifting**: During logical optimization, `LiftStaticTableFilters` in `OracleOptimizePlan` moves residual static `LogicalGet::table_filters` back into a `LogicalFilter` operator above the scan and clears `get->table_filters`[^optimizer-ext].
+2. **Fallback `ExpressionExecutor` Guard**: If a session disables `OptimizerType::EXTENSION`, `OracleInitGlobal` inspects `PhysicalTableScan::table_filters` via `InitializeFallbackFilterExpression` and filters fetched chunks locally with `ExpressionExecutor` (per worker in parallel mode)[^oracle-scan].
+3. **Runtime Dynamic Filter Extraction**: Because `INITIALIZE_ON_EXECUTE` defers `OracleInitGlobal` until the HashJoin build side completes, `TryExtractOracleDynamicFilters` reads populated `dynamic_filters` (`>=`, `<=`, `>`, `<`, `=`, and `IN <= 1000` constants) and appends them to `state->dynamic_where_clauses`[^oracle-scan][^pushdown-dynamic]. DuckDB's HashJoin still performs exact match verification over the returned probe rows.
+
+## 3. OptimizerExtension Rewrites (`RegisterOracleOptimizerExtension`)
+
+`OracleOptimizePlan` rewrites operators directly above eligible Oracle table scans (`!bind.direct_from_sql.empty()` with `enable_pushdown`, no duplicate column names, no remaining `table_filters`, and excluding `oracle_query`)[^optimizer-ext]:
+
+| DuckDB Operator | Oracle SQL Rewrite | Guardrails & Execution Behavior |
+| :--- | :--- | :--- |
+| `LogicalLimit` | `OFFSET m ROWS FETCH NEXT n ROWS ONLY` | Constant `LIMIT`/`OFFSET` only; caps `OCI_ATTR_PREFETCH_ROWS = MinValue<ub4>(prefetch_rows, limit + 1)` and `fetch_size` in `OracleInitGlobal`[^oracle-scan][^optimizer-ext]. |
+| `LogicalTopN` | `ORDER BY "C" ASC\|DESC NULLS FIRST\|LAST OFFSET m ROWS FETCH NEXT n ROWS ONLY` | Direct pushdown-eligible columns only; explicit `NULLS FIRST`/`NULLS LAST` under `NLS_SORT = 'BINARY'`[^optimizer-ext]. |
+| `LogicalAggregate` | `SELECT ["G", ...] COUNT(*) \| COUNT("C") \| MIN("C") \| MAX("C") ... [GROUP BY ...]` | Exact ungrouped and grouped aggregates without `DISTINCT`, `FILTER`, `ORDER BY`, or multiple grouping sets; rewires column bindings with `CorrelatedColumnBindingReplacer`[^optimizer-ext]. |
+| `LogicalDistinct` | `SELECT DISTINCT ...` | Direct `DistinctType::DISTINCT` without `ORDER BY` when distinct targets match all emitted pushdown-eligible columns[^optimizer-ext]. |
+
+## 4. Complex Filter Pushdown (`OraclePushdownComplexFilter`)
+
+`OraclePushdownComplexFilter` evaluates `WHERE` predicates recursively via `TryExtractPredicate` (up to depth `32`) against `bind.pushdown_eligible` and `bind.oracle_type_names`[^pushdown-complex]:
 
 ```
 OraclePushdownComplexFilter(expressions)
        |
-       +---> TryExtractComparison  (=, !=, <, <=, >, >=)
-       +---> TryExtractBetween     (BETWEEN / open or half-open bounds)
-       +---> TryExtractIsNull      (IS NULL / IS NOT NULL)
-       +---> TryExtractIn          (IN with 1..100 non-NULL constants)
-       +---> TryExtractLike        (~~, like_escape, prefix, suffix, contains)
-       +---> Fallback              (retained in plan.residual_expressions for DuckDB)
-```
-
-### Translating to Oracle SQL (`src/oracle_pushdown.cpp`)
-
-`OraclePushdownComplexFilter` checks `bind.settings.enable_pushdown`, skips pushdown when duplicate column names are present, and evaluates each expression against `bind.pushdown_eligible[col_idx]` and `bind.oracle_type_names[col_idx]`[^pushdown-complex]:
-
-```cpp
-OraclePushdownPlan plan;
-plan.clauses = bind.pushdown_clauses;
-for (auto &expr : expressions) {
-	string clause;
-	if (TryExtractComparison(*expr, bind.column_names, get.GetColumnIds(), bind.pushdown_eligible,
-	                         bind.oracle_type_names, clause) ||
-	    TryExtractBetween(*expr, bind.column_names, get.GetColumnIds(), bind.pushdown_eligible,
-	                      bind.oracle_type_names, clause) ||
-	    TryExtractIsNull(*expr, bind.column_names, get.GetColumnIds(), bind.pushdown_eligible, clause) ||
-	    TryExtractIn(*expr, bind.column_names, get.GetColumnIds(), bind.pushdown_eligible, bind.oracle_type_names,
-	                 clause) ||
-	    TryExtractLike(*expr, bind.column_names, get.GetColumnIds(), bind.pushdown_eligible, bind.oracle_type_names,
-	                   clause)) {
-		plan.clauses.push_back(std::move(clause));
-		continue;
-	}
-	plan.residual_expressions.push_back(std::move(expr));
-}
-expressions = std::move(plan.residual_expressions);
+       +---> ShouldDeferNullCheckToStats (leave NOT NULL column IS [NOT] NULL to stats)
+       +---> TryExtractPredicate (recursive up to depth 32)
+       |       +---> CONJUNCTION_OR / CONJUNCTION_AND (every branch must translate)
+       |       +---> TryExtractComparison  (=, !=, <, <=, >, >=)
+       |       +---> TryExtractBetween     (BETWEEN / open or half-open bounds)
+       |       +---> TryExtractIsNull      (IS NULL / IS NOT NULL)
+       |       +---> TryExtractIn          (IN / NULL-safe NOT IN, 1..1000 constants)
+       |       +---> TryExtractLike        (~~, like_escape, prefix, suffix, contains)
+       +---> Fallback                      (kept in plan.residual_expressions for DuckDB)
 ```
 
 ### Supported Pushdown Predicates
 
-| DuckDB Expression | Generated Oracle SQL | Safe Types & Notes |
+| DuckDB Expression | Generated Oracle SQL | Safe Types & Guardrails |
 | :--- | :--- | :--- |
-| `col = 'ABC'` (`TryExtractComparison`) | `"COL" = 'ABC'` (or `N'ABC'` for `NVARCHAR2`) | Numeric (finite), `VARCHAR2`/`NVARCHAR2` (non-empty), `DATE`, `TIMESTAMP` |
-| `col BETWEEN 100 AND 200` (`TryExtractBetween`) | `"COL" BETWEEN 100 AND 200` (or `>` / `<` pair) | Finite non-NULL bounds; supports inclusive and exclusive bounds |
-| `col IS NULL` / `col IS NOT NULL` (`TryExtractIsNull`) | `"COL" IS NULL` / `"COL" IS NOT NULL` | All pushdown-eligible columns |
-| `col IN (1, 2, 3)` (`TryExtractIn`) | `"COL" IN (1, 2, 3)` | 1 to 100 non-NULL constants |
-| `col LIKE 'P%'` / `like_escape` / `prefix` / `suffix` / `contains` (`TryExtractLike`) | `"COL" LIKE 'P%' ESCAPE '\'` (or `N'...'` for `NVARCHAR2`) | `VARCHAR2`, `NVARCHAR2`, `VARCHAR` (non-empty patterns) |
+| `CONJUNCTION_OR` / `CONJUNCTION_AND` | `((...) OR (...))` | Recursive across all child branches; if any branch fails (such as an empty string `''`), the whole `OR` stays residual[^pushdown-complex]. |
+| `col = 'ABC'` (`TryExtractComparison`) | `"COL" = 'ABC'` (or `N'ABC'` / `UNISTR(...)`) | Finite numerics, non-empty `VARCHAR2`/`NVARCHAR2`, `DATE`, `TIMESTAMP`, and UTC `TIMESTAMP_TZ` / `TIMESTAMP_LTZ`[^pushdown-const]. |
+| `col BETWEEN a AND b` (`TryExtractBetween`) | `"COL" BETWEEN a AND b` | Finite non-NULL bounds; supports inclusive and exclusive bounds[^pushdown-complex]. |
+| `col IS [NOT] NULL` (`TryExtractIsNull`) | `"COL" IS [NOT] NULL` | Deferred to DuckDB statistics propagator when `OracleTableEntry::GetStatistics()` guarantees `NOT NULL`[^pushdown-complex]. |
+| `col [NOT] IN (...)` (`TryExtractIn`) | `"COL" IN (...)` / `"COL" NOT IN (...)` | Handles `COMPARE_IN`, `COMPARE_NOT_IN`, and DuckDB 2.0 `OPERATOR_NOT(COMPARE_IN)` for `1` to `1000` (`MAX_ORACLE_IN_ELEMENTS`) non-NULL constants; any `NULL` constant blocks pushdown to preserve SQL three-valued logic[^pushdown-complex]. |
+| `col LIKE 'P%'` / `prefix` / `suffix` / `contains` (`TryExtractLike`) | `"COL" LIKE 'P%' ESCAPE '\'` | Non-empty patterns on `VARCHAR2`, `NVARCHAR2`, and `VARCHAR`[^pushdown-complex][^pushdown-const]. |
 
-### National Character Literals & Binary Collation
+### Empty-String Guard, UTC Timestamps & National Literals (`ConstantToSQL`)
 
-- **National character pushdown**: `ConstantToSQL` and `TryExtractLike` inspect `oracle_type_name` via `IsNationalCharOracleType` (`NVARCHAR2`, `NCHAR`, `NATIONAL CHAR`, `NATIONAL CHARACTER`) and format literals via `TryQuoteOracleStringLiteral`: pure ASCII uses `N'...'`, while non-ASCII UTF-8 strings use `UNISTR('...')` with `\XXXX` BMP escapes and UTF-16 surrogate-pair escapes for 4-byte supplementary code points (`> U+FFFF`)[^pushdown-const]. This avoids OCI's client-side `OCI_NCHAR_LITERAL_REPLACE_ON` `ORA-30186` bug on supplementary UTF-8 while remaining lossless even against legacy single-byte database character sets.
-- **Binary ordering parity**: Session initialization executes `ALTER SESSION SET ... NLS_SORT = 'BINARY' NLS_COMP = 'BINARY'` (`src/oracle_connection_manager.cpp`) so pushed-down string range predicates (`<`, `<=`, `>`, `>=`, `BETWEEN`) follow UTF-8 binary ordering matching DuckDB.
+- **Empty-String Guard**: `ConstantToSQL` and `TryExtractLike` reject empty string literals (`''`) across every predicate and every `CONJUNCTION_OR` branch[^pushdown-const]. Oracle treats `''` as `NULL`, whereas DuckDB treats `''` as a non-null empty string.
+- **UTC `TIMESTAMP_TZ` Literals**: `FormatOracleUtcTimestampLiteral` formats finite `TIMESTAMP_TZ` constants (and `TIMESTAMP` constants targeting Oracle `TIME ZONE` columns) as `TIMESTAMP 'YYYY-MM-DD HH:MM:SS.ffffff +00:00'`[^pushdown-const].
+- **National Character Literals**: For `NVARCHAR2`, `NCHAR`, `NATIONAL CHAR`, and `NATIONAL CHARACTER`, `TryQuoteOracleStringLiteral` emits `N'...'` for pure ASCII and `UNISTR('...')` with UTF-16 escapes (including surrogate pairs above `U+FFFF`) for non-ASCII UTF-8[^pushdown-const].
+- **Binary Collation Parity**: Session initialization sets `NLS_SORT = 'BINARY' NLS_COMP = 'BINARY'` (`src/oracle_connection_manager.cpp`) so pushed string comparisons and `TopN` ordering match DuckDB UTF-8 binary order.
 
 ### Fallback Invariant
 
-If an expression contains unsupported functions, dynamic filters, non-finite floats, `TIMESTAMP_TZ`, empty-string literals, or ineligible columns, extraction returns `false`. `OraclePushdownComplexFilter` moves the expression into `plan.residual_expressions` and assigns it back to `expressions`, so DuckDB evaluates the predicate locally on the fetched chunks[^pushdown-complex][^pushdown-const].
+When an expression contains unsupported functions, casts, non-finite floats, empty-string literals, `NULL` inside `IN`/`NOT IN`, or ineligible columns, extraction returns `false`[^pushdown-complex][^pushdown-const]. `OraclePushdownComplexFilter` keeps that expression in `plan.residual_expressions` so DuckDB evaluates it locally.

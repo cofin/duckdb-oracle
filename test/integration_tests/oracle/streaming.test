@@ -214,6 +214,52 @@ WHERE id = 3;
 ----
 bounded fetch buffer
 
+# Sustained double-buffered async prefetch (25 rows at array_size=3 -> 9 batches, full_batches >= 2)
+query I
+INSERT INTO ora_streaming.streaming_rows (id, payload)
+SELECT i::INTEGER AS id, 'async-prefetch' AS payload
+FROM range(11, 26) tbl(i);
+----
+15
+
+statement ok
+SELECT oracle_debug_reset_stats();
+
+query RI
+SELECT SUM(id), COUNT(*)
+FROM oracle_query(oracle_streaming_conn(), 'SELECT id FROM streaming_rows ORDER BY id');
+----
+325	25
+
+query III
+SELECT
+    (oracle_debug_counter('fetch_calls') >= 9)::INTEGER,
+    (oracle_debug_counter('max_rows_per_fetch') <= 3)::INTEGER,
+    (oracle_debug_counter('scan_buffer_bytes') > 0)::INTEGER;
+----
+1	1	1
+
+# Early LIMIT 7 teardown mid-prefetch (full_batches >= 2 spawns background prefetch thread before early stop)
+query R
+SELECT id
+FROM oracle_query(oracle_streaming_conn(), 'SELECT id FROM streaming_rows ORDER BY id')
+LIMIT 7;
+----
+1
+2
+3
+4
+5
+6
+7
+
+# Verify prefetch thread joined cleanly before stmt/conn_handle teardown and pool reuse
+query I
+SELECT COUNT(*)
+FROM ora_streaming.streaming_rows;
+----
+25
+
 statement ok
 SELECT oracle_execute(oracle_streaming_conn(), 'DROP TABLE streaming_json_docs')
 

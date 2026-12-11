@@ -1,86 +1,93 @@
 ---
 type: Architecture
 title: DuckDB Extension Architecture & Subsystems
-description: Extension loading lifecycle, catalog integration, storage extension registration, and secret management in DuckDB.
+description: Extension loading lifecycle, catalog integration, storage extension registration, optimizer pushdown, parallel scans, and secret management in DuckDB v2.0.1.
 x-scope: architecture
 x-domain: duckdb
 status: stable
-tags: [duckdb, extension-api, catalog, storage-extension, secret-manager]
+tags: [duckdb, extension-api, catalog, storage-extension, optimizer-extension, parallel-scan, secret-manager]
 generated:
   by: flow/0.27.0
   at: 2026-11-07T17:36:00Z
 verified:
   - by: agent:bb-learn
-    at: 2026-12-11T05:26:00Z
-    commit: 293c117
+    at: 2026-12-11T17:55:00Z
+    commit: 4980576
 sources:
   - id: ext-entry
     resource: repo:src/oracle_extension.cpp::LoadInternal
-    title: Extension entrypoint, function registration, and storage extension hook
+    title: Extension entrypoint, function registration, and extension options hook
+  - id: ext-options
+    resource: repo:src/oracle_settings.cpp::RegisterOracleExtensionOptions
+    title: Extension options, storage extension, and optimizer extension registration
+  - id: optimizer-ext
+    resource: repo:src/oracle_optimizer.cpp::RegisterOracleOptimizerExtension
+    title: OptimizerExtension filter lifting and LIMIT/TopN/AGGREGATE/DISTINCT rewrites
   - id: storage-ext
     resource: repo:src/storage/oracle_storage_extension.cpp::OracleAttach
     title: Per-ATTACH OracleCatalogState creation and transaction manager registration
   - id: catalog-state
-    resource: repo:src/storage/oracle_catalog.cpp::OracleCatalogState
-    title: Per-ATTACH metadata queries, cache generation counter, and pooled connection release
+    resource: repo:src/storage/oracle_catalog.cpp::OracleCatalogState::InitializeMetadata
+    title: Single-connection ATTACH metadata initialization, user_* routing, and partition loading
   - id: schema-entry
     resource: repo:src/storage/oracle_schema_entry.cpp::OracleCatalog
-    title: Direct Catalog and SchemaCatalogEntry inheritance and PlanInsert routing
+    title: Direct Catalog and SchemaCatalogEntry inheritance, bulk scan hydration, and PlanInsert
   - id: table-entry
-    resource: repo:src/storage/oracle_table_entry.cpp::OracleTableEntry::LoadColumns
-    title: Column metadata, NotNullConstraint, and ALL_TABLES.NUM_ROWS discovery
+    resource: repo:src/storage/oracle_table_entry.cpp::OracleTableEntry::GetScanFunction
+    title: Zero-RTT scan binding from cached OracleColumnMetadata and pushdown wiring
+  - id: table-stats
+    resource: repo:src/storage/oracle_table_entry.cpp::OracleTableEntry::GetStatistics
+    title: Zero-RTT column nullability statistics for NOT NULL Oracle columns
+  - id: parallel-scan
+    resource: repo:src/oracle_scan.cpp::OracleInitLocal
+    title: Snapshot-consistent parallel AS OF SCN partition and ROWID-range scans
   - id: secret-mgr
-    resource: repo:src/oracle_secret.cpp::RegisterOracleSecret
-    title: DuckDB SecretManager TYPE oracle registration
+    resource: repo:src/oracle_secret.cpp::CreateOracleSecretFromConfig
+    title: DuckDB SecretManager TYPE oracle credential parsing and redaction
 ---
 
 # DuckDB Extension Architecture & Subsystems
 
 <!-- truth: start -->
-- `src/oracle_extension.cpp` uses `DUCKDB_CPP_EXTENSION_ENTRY(oracle, loader)` and `extension_config.cmake` invokes both `duckdb_extension_load(oracle)` and `duckdb_extension_statically_link(oracle)`[^ext-entry].
-- `OracleAttach` (`src/storage/oracle_storage_extension.cpp`) allocates a dedicated `make_shared_ptr<OracleCatalogState>` per `ATTACH` so concurrent attachments remain isolated[^storage-ext].
-- `OracleCatalog` and `OracleSchemaEntry` (`src/storage/oracle_schema_entry.cpp`) inherit directly from `duckdb::Catalog` and `duckdb::SchemaCatalogEntry` (`info.internal = false`, never `DuckCatalog`) and synchronize cached entries via `OracleCatalogState::cache_generation`[^catalog-state][^schema-entry].
-- `OracleTableEntry::LoadColumns` (`src/storage/oracle_table_entry.cpp`) loads column types, `NotNullConstraint`, and `ALL_TABLES.NUM_ROWS` (`estimated_row_count`) in one round-trip. `GetScanFunction` wires `projection_pushdown = true`, `filter_pushdown = false`, `pushdown_complex_filter = OraclePushdownComplexFilter`, and optimizer callbacks (`get_bind_info`, `get_table_entry`, `cardinality`, `to_string`)[^table-entry].
+- `duckdb-oracle` `v0.3.3` targets DuckDB `v2.0.1` via `DUCKDB_CPP_EXTENSION_ENTRY(oracle, loader)` and `extension_config.cmake` (`duckdb_extension_load` plus `duckdb_extension_statically_link`), linking only `${CMAKE_DL_LIBS}` with zero OCI SDK dependency[^ext-entry].
+- `RegisterOracleExtensionOptions` registers extension settings, `StorageExtension::Register(config, "oracle", ...)`, and `RegisterOracleOptimizerExtension(config)` (`src/oracle_optimizer.cpp`)[^ext-options][^optimizer-ext].
+- `OracleOptimizePlan` lifts residual static `LogicalGet::table_filters` back into `LogicalFilter` and rewrites `LogicalLimit`, safe `LogicalTopN`, exact `LogicalAggregate` (`COUNT(*)`, `COUNT(col)`, `MIN`, `MAX`), and `LogicalDistinct` over direct Oracle scans (`!direct_from_sql.empty()`)[^optimizer-ext].
+- `OracleAttach` allocates an isolated `OracleCatalogState` per `ATTACH`. `InitializeMetadata()` resolves `CURRENT_SCHEMA`, `SESSION_USER`, and Oracle version on one connection, enabling `session_user`-gated `user_*` dictionary views and exact uppercase predicates[^storage-ext][^catalog-state].
+- `OracleSchemaEntry::Scan()` hydrates all schema tables in bulk (`OracleTableEntry::CreateBulk`). `OracleTableEntry::GetScanFunction()` binds scans from cached `OracleColumnMetadata` with zero `OCI_DESCRIBE_ONLY` round-trips, and `GetStatistics()` reports `StatsInfo::CANNOT_HAVE_NULL_VALUES` when `nullable == false`[^schema-entry][^table-entry][^table-stats].
+- `OracleInitLocal` and `OracleScanState::MaxThreads()` execute snapshot-consistent parallel `AS OF SCN` partition and `ROWID`-range scans when `estimated_rows >= 100000` and `connection_limit >= 2`, capped at `MinValue<idx_t>(connection_limit, 8)` workers[^parallel-scan].
 <!-- truth: end -->
 
-DuckDB extensions dynamically extend the core database engine with custom storage backends, table functions, scalar functions, type systems, and authentication mechanisms without modifying upstream DuckDB binaries[^ext-entry].
+DuckDB extensions extend the database engine with custom storage backends, optimizer rules, table functions, scalar functions, and secrets without modifying upstream DuckDB binaries[^ext-entry].
 
 ```
 +-----------------------------------------------------------------------------------+
-| DuckDB Core Engine (v2.0.0)                                                        |
+| DuckDB Core Engine (v2.0.1) / duckdb-oracle (v0.3.3)                              |
 +-----------------------------------------------------------------------------------+
        |                                       |
-       v (Load & Initialize)                   v (Resolve Credentials)
+       v (LoadInternal)                        v (RegisterOracleFunctions)
 +-------------------------------+      +--------------------------------------------+
-| Extension Entry Point         |      | SecretManager (`TYPE oracle`)              |
-| - DUCKDB_CPP_EXTENSION_ENTRY  |      | - Key: secret name / scope                 |
-|   (oracle, loader)            |      | - Fields: user, password, host, port, etc. |
+| Options & Extension Hooks     |      | Table, Scalar & Secret Functions           |
+| - StorageExtension ("oracle") |      | - SecretManager (`TYPE oracle`)            |
+| - RegisterOracleOptimizerExt  |      | - oracle_scan (filter + parallel scans)    |
+| - 15 oracle_* settings        |      | - oracle_query / oracle_execute            |
 +-------------------------------+      +--------------------------------------------+
-       |
-       +---------------------------------------+
        |                                       |
-       v                                       v
+       v (OracleAttach)                        v (OracleOptimizePlan)
 +-------------------------------+      +--------------------------------------------+
-| StorageExtension Hook         |      | Table & Scalar Functions                   |
-| - attach: Create OracleCatalog|      | - oracle_scan: Table scan function         |
-| - create_transaction_manager  |      | - oracle_query: Raw SQL query function     |
-+-------------------------------+      | - oracle_execute: DDL/DML function         |
-       |                               | - oracle_clear_cache: Cache invalidation   |
-       v                               +--------------------------------------------+
-+-------------------------------+
-| Catalog Subsystem             |
-| - OracleCatalog               |
-|   +---> OracleCatalogState    |
-|   +---> OracleSchemaEntry     |
-|           +---> OracleTable   |
-|                   +-> GetScan |
+| Catalog Subsystem             |      | Optimizer & Parallel Scan Execution        |
+| - OracleCatalog               |      | - Lift static table_filters                |
+|   +---> OracleCatalogState    |      | - Push LIMIT / TopN / AGG / DISTINCT       |
+|   +---> OracleSchemaEntry     |      | - Extract dynamic HashJoin filters         |
+|           +---> OracleTable   |      | - Parallel AS OF SCN (partition / ROWID)   |
+|                   +-> GetScan |      +--------------------------------------------+
+|                   +-> GetStats|
 |   +---> PlanInsert            |
 +-------------------------------+
 ```
 
-## 1. Extension Loading Lifecycle & Static/Loadable Build Registration
+## 1. Extension Loading Lifecycle & Build Registration
 
-When DuckDB runs `LOAD oracle;`, the runtime invokes the C++ extension entrypoint generated by `DUCKDB_CPP_EXTENSION_ENTRY` (`src/oracle_extension.cpp`)[^ext-entry]:
+When DuckDB executes `LOAD oracle;`, it calls the entrypoint defined by `DUCKDB_CPP_EXTENSION_ENTRY(oracle, loader)` in `src/oracle_extension.cpp`[^ext-entry]:
 
 ```cpp
 DUCKDB_CPP_EXTENSION_ENTRY(oracle, loader) {
@@ -88,46 +95,57 @@ DUCKDB_CPP_EXTENSION_ENTRY(oracle, loader) {
 }
 ```
 
-- **Version Lockstep**: `DUCKDB_CPP_EXTENSION_ENTRY` exports `oracle_duckdb_cpp_init(ExtensionLoader &)` and `oracle_version()` returning the DuckDB C API version compiled into the extension.
-- **`LoadInternal(ExtensionLoader &loader)`**: Registers functions (`loader.RegisterFunction(...)`), settings (`config.AddExtensionOption(...)`), secrets (`RegisterOracleSecret(loader)`), and storage hooks (`config.storage_extensions["oracle"]`)[^ext-entry].
-- **Dual CMake Registration (`extension_config.cmake`)**: In DuckDB `v2.0.0`, `extension_config.cmake` calls both `duckdb_extension_load(oracle)` and `duckdb_extension_statically_link(oracle)` so static targets (`unittest`, `duckdb` shell) link `oracle_extension` and receive `-DEXT_VERSION_ORACLE="..."`.
-- **Zero-SDK Load Contract (`CMakeLists.txt`)**: Neither `oracle_extension` nor `oracle_loadable_extension` links against `libclntsh` at build time (only `${CMAKE_DL_LIBS}`). This allows `FORCE INSTALL oracle; LOAD oracle;` in `duckdb/community-extensions` documentation and verification jobs to succeed on clean runners without Oracle Instant Client installed.
+- **Version Lockstep**: `DUCKDB_CPP_EXTENSION_ENTRY` exports `oracle_duckdb_cpp_init(ExtensionLoader &)` and `oracle_version()` matching DuckDB `v2.0.1` (`duckdb-oracle` `v0.3.3`)[^ext-entry].
+- **`LoadInternal(ExtensionLoader &loader)`**: Calls `RegisterOracleFunctions(loader)` (secret type, `oracle_scan`, `oracle_query`, `oracle_execute`, cache/debug scalar functions) and `RegisterOracleExtensionOptions(config)`[^ext-entry][^ext-options].
+- **Extension Hooks (`src/oracle_settings.cpp`)**: `RegisterOracleExtensionOptions(DBConfig &)` registers all `oracle_*` settings, calls `StorageExtension::Register(config, "oracle", CreateOracleStorageExtension())`, and calls `RegisterOracleOptimizerExtension(config)`[^ext-options][^optimizer-ext].
+- **Dual CMake Registration (`extension_config.cmake`)**: DuckDB `v2.0.1` builds invoke both `duckdb_extension_load(oracle)` and `duckdb_extension_statically_link(oracle)` so static binaries link `oracle_extension` and receive `-DEXT_VERSION_ORACLE="..."`.
+- **Zero-SDK Load Contract (`CMakeLists.txt`)**: Neither `oracle_extension` nor `oracle_loadable_extension` links against `libclntsh` at build time (only `${CMAKE_DL_LIBS}`). `LOAD oracle;` succeeds without Oracle Instant Client installed.
 
-## 2. Storage Extension Interface (`StorageExtension`)
+## 2. Optimizer Extension (`src/oracle_optimizer.cpp`)
 
-DuckDB allows custom engines to act as attached databases via `ATTACH '' AS ora (TYPE oracle, ...)`[^storage-ext]:
+`RegisterOracleOptimizerExtension(DBConfig &)` installs `OracleOptimizePlan` into DuckDB's `OptimizerExtension` pipeline[^optimizer-ext]:
 
-```cpp
-auto &config = DBConfig::GetConfig(db);
-auto storage_extension = make_uniq<OracleStorageExtension>();
-config.storage_extensions["oracle"] = std::move(storage_extension);
-```
+- **Residual Static Filter Lifting**: `LiftStaticTableFilters` inspects `LogicalGet::table_filters` on Oracle scans and lifts static predicates back into a `LogicalFilter` above the scan while leaving `dynamic_filters` intact for runtime extraction[^optimizer-ext].
+- **Direct Scan Eligibility**: Operator rewrites run only on direct Oracle table scans (`!bind.direct_from_sql.empty()` with `bind.settings.enable_pushdown`, no duplicate column names, no remaining `table_filters`, and excluding raw `oracle_query`)[^optimizer-ext].
+- **Rewritten Logical Operators**:
+  - `LogicalLimit`: Pushes constant `LIMIT`/`OFFSET` into `OFFSET m ROWS FETCH NEXT n ROWS ONLY` on Oracle and caps `OCI_ATTR_PREFETCH_ROWS`[^optimizer-ext].
+  - Safe `LogicalTopN`: Pushes `ORDER BY` columns with explicit `NULLS FIRST`/`NULLS LAST` (under `NLS_SORT = 'BINARY'`) alongside `OFFSET`/`FETCH NEXT`[^optimizer-ext].
+  - Exact `LogicalAggregate`: Rewrites ungrouped and grouped `COUNT(*)`, `COUNT(col)`, `MIN(col)`, and `MAX(col)` directly onto the Oracle scan and rewires parent column bindings via `CorrelatedColumnBindingReplacer`[^optimizer-ext].
+  - `LogicalDistinct`: Emits `SELECT DISTINCT` when distinct targets match all emitted pushdown-eligible columns[^optimizer-ext].
 
-- **`OracleAttach` (`src/storage/oracle_storage_extension.cpp`)**: Allocates a dedicated `make_shared_ptr<OracleCatalogState>(connection_string, wallet_path)` for every `ATTACH` invocation, applies per-attachment options via `state->ApplyOptions(info.options)`, registers the state under the attached database alias (`OracleCatalogState::Register(state, name)`), and returns `CreateOracleCatalog(&db, state)`[^storage-ext].
-- **`OracleCreateTransactionManager`**: Looks up the per-catalog state via `OracleCatalogState::LookupByAlias(db.GetName())` and constructs `OracleTransactionManager(db, state)` with a mutex-guarded active transaction map.
+## 3. Storage Extension & Per-ATTACH Catalog Hierarchy
 
-## 3. Catalog & Schema Hierarchy (Per-ATTACH State Isolation)
+DuckDB attaches Oracle databases via `ATTACH '' AS ora (TYPE oracle, ...)` through `OracleAttach` (`src/storage/oracle_storage_extension.cpp`)[^storage-ext].
 
-DuckDB organizes attached databases into a tree of catalog objects with strict per-`ATTACH` catalog state isolation:
+- **`OracleAttach` & Transaction Manager**: Allocates an isolated `make_shared_ptr<OracleCatalogState>` per `ATTACH`, applies per-attach options via `ApplyOptions`, registers the alias, and pairs it with `OracleTransactionManager`[^storage-ext].
+- **`OracleCatalogState` (`src/storage/oracle_catalog.cpp`)**[^catalog-state]:
+  - **`InitializeMetadata()`**: Runs once on `ATTACH` using a single pooled connection to query `SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA')`, `SYS_CONTEXT('USERENV', 'SESSION_USER')`, and Oracle version detection (`DetectOracleVersionWithConnection`)[^catalog-state].
+  - **`user_*` View Routing & Uppercase Predicates**: When `IsSessionUserOwner(schema)` holds, metadata queries target `user_objects`, `user_tables`, `user_tab_columns`, `user_part_tables`, and `user_part_key_columns` instead of `all_*` views. `BuildIdentifierPredicate` emits exact `col = :1` predicates for uppercase identifiers to preserve dictionary index scans[^catalog-state].
+  - **Single-Connection `LoadPartitionMetadata()`**: Reuses one `OracleConnection` across partition table, partition key, partition name, and subpartition queries without extra pool checkouts[^catalog-state].
+  - **Cache Generation & Pointer Stability**: `ClearCaches()` increments an atomic `cache_generation` counter. `OracleCatalog` and `OracleSchemaEntry` retire evicted entries into `retired_schemas`/`retired_tables` so in-flight pointers remain valid[^catalog-state][^schema-entry].
+  - **Local Synonym Filtering & Attach Overrides**: `ListObjects` enumerates only local (`db_link IS NULL`) synonyms targeting tables, views, or materialized views. `attach_overridden_keys` preserves `ATTACH` options unless overridden by `SettingScope::LOCAL`.
+- **`OracleCatalog` & `OracleSchemaEntry` (`src/storage/oracle_schema_entry.cpp`)**[^schema-entry]:
+  - Both inherit directly from `duckdb::Catalog` and `duckdb::SchemaCatalogEntry` (`info.internal = false`, never `DuckCatalog`), exposing Oracle schemas and tables in `duckdb_schemas`, `duckdb_tables`, `duckdb_columns`, and `information_schema.*`[^schema-entry].
+  - **Bulk Schema Scan Hydration**: `OracleSchemaEntry::Scan()` calls `OracleTableEntry::CreateBulk()` to hydrate all missing tables in a schema via one `user_tab_columns`/`all_tab_columns` round-trip instead of $N$ per-table metadata queries[^schema-entry].
+  - **`PlanInsert`**: Passes resolved `oracle_table.GetSchemaName()`, `oracle_table.GetTableName()`, and cached `oracle_table.GetColumnMetadata()` into `PhysicalOracleInsert`[^schema-entry].
+- **`OracleTableEntry` (`src/storage/oracle_table_entry.cpp`)**[^table-entry][^table-stats]:
+  - **Zero-RTT `GetScanFunction()`**: Builds `OracleBindData` directly from cached `OracleColumnMetadata` without issuing `OCI_DESCRIBE_ONLY`. It wires `projection_pushdown = true`, `filter_pushdown = true`, `filter_prune = false`, `supports_pushdown_type = OracleSupportsPushdownType`, `TableFunctionInitialization::INITIALIZE_ON_EXECUTE`, `pushdown_complex_filter = OraclePushdownComplexFilter`, `statistics = OracleTableScanStatistics`, `OracleInitLocal`, and optimizer callbacks (`get_bind_info`, `get_table_entry`, `cardinality`, `to_string`)[^table-entry].
+  - **Zero-RTT `GetStatistics()`**: Returns `BaseStatistics` marked with `StatsInfo::CANNOT_HAVE_NULL_VALUES` when `column_metadata[column_id].nullable == false`, avoiding any Oracle round-trip[^table-stats].
 
-1. **`OracleCatalogState` (`src/storage/oracle_catalog.cpp`)**[^catalog-state]:
-   - Encapsulates metadata discovery queries (`ALL_USERS`, `ALL_OBJECTS`, `ALL_SYNONYMS`, `ALL_TAB_COLUMNS`, `ALL_VEC_COLUMNS`, `ALL_PART_TABLES`, `ALL_TAB_PARTITIONS`) using parameterized bind variables (`ExecuteMetadataQueryWithStringBinds`), lazy schema discovery (`oracle_lazy_schema_loading`), `CURRENT_SCHEMA` resolution, and per-catalog metadata caches.
-   - Maintains an atomic `cache_generation` counter incremented by `ClearCaches()` so `OracleCatalog` and `OracleSchemaEntry` synchronize their in-memory entry caches in $O(1)$ time while moving evicted entries to `retired_schemas` / `retired_tables` to preserve pointer stability for in-flight queries.
-   - Filters `SYNONYM` rows in `ListObjects` so only local (`db_link IS NULL`) synonyms targeting `TABLE`, `VIEW`, or `MATERIALIZED VIEW` objects in `ALL_OBJECTS` are enumerated.
-   - Acquires a short-lived `OracleConnection` inside `ExecuteMetadataQuery` / `ExecuteMetadataQueryWithStringBinds` that immediately returns its pooled handle to `OracleConnectionManager` after each metadata query, preventing self-deadlock when `oracle_connection_limit = 1`.
-   - Records per-`ATTACH` options in `settings.attach_overridden_keys` so `GetOracleSettings` preserves `ATTACH`-level overrides unless a session explicitly sets a `SettingScope::LOCAL` override.
+## 4. Parallel Snapshot-Consistent Scans (`OracleInitLocal` & `MaxThreads`)
 
-2. **`OracleCatalog` & `OracleSchemaEntry` (`src/storage/oracle_schema_entry.cpp`)**[^schema-entry]:
-   - `OracleCatalog` subclasses `duckdb::Catalog` directly (never `DuckCatalog`), overriding `LookupSchema`, `ScanSchemas`, `GetDefaultSchema`, `InMemory()`, `GetDBPath()` (redacting passwords via `RedactOracleConnectionString`), `GetDatabaseSize()`, and `PlanInsert` (passing resolved `oracle_table.GetSchemaName()` and `oracle_table.GetTableName()` to `PhysicalOracleInsert` for cross-schema and synonym-backed targets).
-   - `OracleSchemaEntry` subclasses `duckdb::SchemaCatalogEntry` directly with `info.internal = false`, exposing attached Oracle schemas and tables in `duckdb_schemas`, `duckdb_tables`, `duckdb_columns`, and `information_schema.*`. It overrides `LookupEntry`, `GetSimilarEntry` (scoring `ListObjects` without $N$ `all_tab_columns` queries), and `Scan` (skipping unsupported tables via `unresolvable_entries` while keeping `LookupEntry` strict). Unsupported DDL throws `BinderException`.
+`OracleInitGlobal`, `OracleInitLocal`, and `OracleScanState::MaxThreads()` (`src/oracle_scan.cpp`) coordinate parallel `AS OF SCN` scans across multiple pooled connections[^parallel-scan]:
 
-3. **`OracleTableEntry` (`src/storage/oracle_table_entry.cpp`)**[^table-entry]:
-   - Subclasses `duckdb::TableCatalogEntry`, loading column metadata, `NotNullConstraint` (`NULLABLE = 'N'`), and `ALL_TABLES.NUM_ROWS` (`estimated_row_count`) in a single round-trip via `LEFT JOIN all_tables` on `ALL_TAB_COLUMNS` (and enriching Oracle 23ai `VECTOR` columns from `ALL_VEC_COLUMNS` and spatial SRIDs from `ALL_SDO_GEOM_METADATA`).
-   - Overrides `GetScanFunction` to build `OracleBindData` with column metadata, `original_types`, `estimated_row_count`, and `table_entry = this`. It wires `projection_pushdown = true`, `filter_pushdown = false`, `pushdown_complex_filter = OraclePushdownComplexFilter`, and optimizer callbacks (`get_bind_info`, `get_table_entry`, `cardinality`, `to_string`).
+- **Eligibility & Worker Cap**: Parallel planning activates on direct base-table scans with `estimated_rows >= 100000` (`PARALLEL_SCAN_MIN_ROWS`) and `connection_limit >= 2`. Worker count is capped at `MinValue<idx_t>(connection_limit, 8)` (`PARALLEL_SCAN_MAX_WORKERS`) and limited by available splits[^parallel-scan].
+- **Snapshot SCN Acquisition**: `TryPlanParallelSplits` reads a consistent snapshot SCN via `SELECT CURRENT_SCN FROM V$DATABASE` with fallback to `DBMS_FLASHBACK.GET_SYSTEM_CHANGE_NUMBER`[^parallel-scan].
+- **Split Strategies**:
+  - **Partitioned Tables**: Loads cached `LoadPartitionMetadata` and emits one `PARTITION ("P") AS OF SCN <scn>` split per partition when at least two partitions exist[^parallel-scan].
+  - **Non-Partitioned Tables**: Queries `DBA_EXTENTS` joined with `USER_OBJECTS` (for `session_user`) or `ALL_OBJECTS` (for other owners) because `USER_EXTENTS` omits `RELATIVE_FNO` and `BLOCK_ID`, merges contiguous block runs, and synthesizes `ROWID` ranges via `DBMS_ROWID.ROWID_CREATE` over `AS OF SCN <scn>`[^parallel-scan].
+- **Silent Single-Thread Fallback**: `MaxThreads()` falls back to `1` without error when SCN or extent privileges are unavailable, when an explicit `AS OF` clause is set, or when pushed `LIMIT`, `TopN`, `AGGREGATE`, or `DISTINCT` is active[^parallel-scan].
 
-## 4. SecretManager Integration (`src/oracle_secret.cpp`)
+## 5. SecretManager Integration (`src/oracle_secret.cpp`)
 
-DuckDB includes a unified `SecretManager` for persistent and temporary credential storage[^secret-mgr]. The extension registers an `oracle` secret type:
+`RegisterOracleFunctions` registers the `oracle` secret type and `CreateOracleSecretFromConfig`, which validates connection parameters and marks `password` in `redact_keys`[^secret-mgr]:
 
 ```sql
 CREATE SECRET my_oracle (
@@ -141,4 +159,4 @@ CREATE SECRET my_oracle (
 ATTACH '' AS ora (TYPE oracle, SECRET my_oracle);
 ```
 
-The extension resolves secrets during `ATTACH` or table function invocation via `ResolveOracleConnection` (`src/oracle_connection_resolver.cpp`), automatically parsing wallet paths, credentials, and host descriptors.
+`ResolveOracleConnection` (`src/oracle_connection_resolver.cpp`) resolves secrets during `ATTACH` and table-function calls, extracting wallet paths, credentials, and service descriptors.

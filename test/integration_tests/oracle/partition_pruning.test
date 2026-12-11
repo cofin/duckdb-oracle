@@ -150,6 +150,240 @@ SELECT CASE
 ----
 1
 
+# Privileged parallel AS OF SCN partition & ROWID-range scans (duckdb_parallel)
+statement ok
+CREATE OR REPLACE MACRO oracle_parallel_conn() AS 'duckdb_parallel/duckdb_parallel@//${ORACLE_HOST}:${ORACLE_PORT}/${ORACLE_SERVICE}';
+
+statement ok
+CREATE OR REPLACE SECRET oracle_parallel_test (
+    TYPE ORACLE,
+    USER 'duckdb_parallel',
+    PASSWORD 'duckdb_parallel',
+    HOST '${ORACLE_HOST}',
+    PORT ${ORACLE_PORT},
+    SERVICE '${ORACLE_SERVICE}'
+);
+
+statement ok
+SELECT oracle_execute(oracle_parallel_conn(), '
+    BEGIN
+        EXECUTE IMMEDIATE ''DROP TABLE parallel_part_probe PURGE'';
+    EXCEPTION
+        WHEN OTHERS THEN
+            IF SQLCODE != -942 THEN
+                RAISE;
+            END IF;
+    END;
+')
+
+statement ok
+SELECT oracle_execute(oracle_parallel_conn(), '
+    BEGIN
+        EXECUTE IMMEDIATE ''DROP TABLE parallel_rowid_probe PURGE'';
+    EXCEPTION
+        WHEN OTHERS THEN
+            IF SQLCODE != -942 THEN
+                RAISE;
+            END IF;
+    END;
+')
+
+statement ok
+SELECT oracle_execute(oracle_parallel_conn(), '
+    CREATE TABLE parallel_part_probe (
+        id NUMBER(10),
+        grp NUMBER(5)
+    )
+    PARTITION BY RANGE (id) (
+        PARTITION p1 VALUES LESS THAN (25001),
+        PARTITION p2 VALUES LESS THAN (50001),
+        PARTITION p3 VALUES LESS THAN (75001),
+        PARTITION p4 VALUES LESS THAN (100001)
+    )
+')
+
+statement ok
+SELECT oracle_execute(oracle_parallel_conn(), 'INSERT /*+ APPEND */ INTO parallel_part_probe SELECT LEVEL, MOD(LEVEL, 10) FROM DUAL CONNECT BY LEVEL <= 100000')
+
+statement ok
+SELECT oracle_execute(oracle_parallel_conn(), 'BEGIN DBMS_STATS.GATHER_TABLE_STATS(USER, ''PARALLEL_PART_PROBE'', estimate_percent => 100); END;')
+
+statement ok
+SELECT oracle_execute(oracle_parallel_conn(), '
+    CREATE TABLE parallel_rowid_probe (
+        id NUMBER(10),
+        payload VARCHAR2(100)
+    )
+    STORAGE (INITIAL 64K NEXT 64K)
+')
+
+statement ok
+SELECT oracle_execute(oracle_parallel_conn(), 'INSERT /*+ APPEND */ INTO parallel_rowid_probe SELECT LEVEL, RPAD(''x'', 80, ''x'') FROM DUAL CONNECT BY LEVEL <= 100000')
+
+statement ok
+SELECT oracle_execute(oracle_parallel_conn(), 'BEGIN DBMS_STATS.GATHER_TABLE_STATS(USER, ''PARALLEL_ROWID_PROBE'', estimate_percent => 100); END;')
+
+# Wait past Oracle's ~3s SMON SCN-to-time mapping window so AS OF SCN flashback queries never hit ORA-01466 on fast hosts
+statement ok
+SELECT oracle_execute(oracle_parallel_conn(), 'BEGIN DBMS_SESSION.SLEEP(5); END;')
+
+statement ok
+SELECT oracle_clear_cache();
+
+statement ok
+ATTACH '' AS ora_par (TYPE ORACLE, SECRET 'oracle_parallel_test');
+
+# Baseline single-threaded scan parity (oracle_connection_limit = 1)
+statement ok
+SET oracle_connection_limit = 1;
+
+query IIII
+SELECT SUM(id), COUNT(id), MIN(id), MAX(id)
+FROM ora_par.duckdb_parallel.parallel_part_probe;
+----
+5000050000	100000	1	100000
+
+query IIII
+SELECT SUM(id), COUNT(id), MIN(id), MAX(id)
+FROM ora_par.duckdb_parallel.parallel_rowid_probe;
+----
+5000050000	100000	1	100000
+
+# Parallel AS OF SCN partition and ROWID-range scans (oracle_connection_limit = 4)
+statement ok
+SET oracle_connection_limit = 4;
+
+statement ok
+SELECT oracle_debug_reset_stats();
+
+query IIII
+SELECT SUM(id), COUNT(id), MIN(id), MAX(id)
+FROM ora_par.duckdb_parallel.parallel_part_probe;
+----
+5000050000	100000	1	100000
+
+query I
+SELECT CASE
+    WHEN contains(oracle_debug_last_query(), 'AS OF SCN')
+     AND contains(oracle_debug_last_query(), 'PARTITION (')
+    THEN 1 ELSE 0 END;
+----
+1
+
+statement ok
+SELECT oracle_debug_reset_stats();
+
+query IIII
+SELECT SUM(id), COUNT(id), MIN(id), MAX(id)
+FROM ora_par.duckdb_parallel.parallel_rowid_probe;
+----
+5000050000	100000	1	100000
+
+query I
+SELECT CASE
+    WHEN contains(oracle_debug_last_query(), 'AS OF SCN')
+     AND contains(oracle_debug_last_query(), 'ROWID BETWEEN CHARTOROWID(')
+    THEN 1 ELSE 0 END;
+----
+1
+
+# Pushed TopN stays exact and single-threaded even under oracle_connection_limit = 4
+statement ok
+SELECT oracle_debug_reset_stats();
+
+query I
+SELECT id
+FROM ora_par.duckdb_parallel.parallel_part_probe
+ORDER BY id ASC
+LIMIT 5;
+----
+1
+2
+3
+4
+5
+
+query I
+SELECT CASE
+    WHEN contains(oracle_debug_last_query(), 'FETCH NEXT 5 ROWS ONLY')
+     AND NOT contains(oracle_debug_last_query(), 'AS OF SCN')
+    THEN 1 ELSE 0 END;
+----
+1
+
+# Unprivileged fallback (duckdb_test lacks V$DATABASE and DBMS_FLASHBACK)
+statement ok
+SELECT oracle_execute(oracle_partition_conn(), '
+    BEGIN
+        EXECUTE IMMEDIATE ''DROP TABLE parallel_unpriv_probe PURGE'';
+    EXCEPTION
+        WHEN OTHERS THEN
+            IF SQLCODE != -942 THEN
+                RAISE;
+            END IF;
+    END;
+')
+
+statement ok
+SELECT oracle_execute(oracle_partition_conn(), '
+    CREATE TABLE parallel_unpriv_probe (
+        id NUMBER(10),
+        grp NUMBER(5)
+    )
+    PARTITION BY RANGE (id) (
+        PARTITION pu1 VALUES LESS THAN (25001),
+        PARTITION pu2 VALUES LESS THAN (50001),
+        PARTITION pu3 VALUES LESS THAN (75001),
+        PARTITION pu4 VALUES LESS THAN (100001)
+    )
+')
+
+statement ok
+SELECT oracle_execute(oracle_partition_conn(), 'INSERT /*+ APPEND */ INTO parallel_unpriv_probe SELECT LEVEL, MOD(LEVEL, 10) FROM DUAL CONNECT BY LEVEL <= 100000')
+
+statement ok
+SELECT oracle_execute(oracle_partition_conn(), 'BEGIN DBMS_STATS.GATHER_TABLE_STATS(USER, ''PARALLEL_UNPRIV_PROBE'', estimate_percent => 100); END;')
+
+statement ok
+SELECT oracle_clear_cache();
+
+statement ok
+SET oracle_connection_limit = 4;
+
+statement ok
+SELECT oracle_debug_reset_stats();
+
+query II
+SELECT SUM(id), COUNT(id)
+FROM ora_partition.duckdb_test.parallel_unpriv_probe;
+----
+5000050000	100000
+
+query I
+SELECT CASE
+    WHEN NOT contains(oracle_debug_last_query(), 'AS OF SCN')
+    THEN 1 ELSE 0 END;
+----
+1
+
+statement ok
+SET oracle_connection_limit = 8;
+
+statement ok
+DETACH ora_par;
+
+statement ok
+SELECT oracle_execute(oracle_parallel_conn(), 'DROP TABLE parallel_part_probe PURGE')
+
+statement ok
+SELECT oracle_execute(oracle_parallel_conn(), 'DROP TABLE parallel_rowid_probe PURGE')
+
+statement ok
+SELECT oracle_execute(oracle_partition_conn(), 'DROP TABLE parallel_unpriv_probe PURGE')
+
+statement ok
+DROP SECRET oracle_parallel_test;
+
 statement ok
 DETACH ora_partition;
 

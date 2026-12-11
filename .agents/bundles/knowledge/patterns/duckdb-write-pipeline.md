@@ -1,117 +1,113 @@
 ---
 type: Pattern
 title: "DuckDB Write Pipeline: Sink, Combine & Finalize"
-description: Implementation of DuckDB's PhysicalOperator Sink pattern for high-speed writes into Oracle tables via PhysicalOracleInsert.
+description: PhysicalOracleInsert sink pipeline with cached metadata, off-lock formatting, binary OCIDateTime array binds, commit fusion, and async double buffering.
 x-scope: pattern
 x-domain: duckdb
 status: stable
-tags: [duckdb, write-pipeline, sink-pattern, physical-operator, array-insert]
+tags: [duckdb, write-pipeline, sink-pattern, physical-operator, array-insert, commit-fusion]
 generated:
   by: flow/0.27.0
   at: 2026-11-07T17:36:00Z
 verified:
   - by: agent:bb-learn
-    at: 2026-11-15T18:18:00Z
-    commit: 499ea2c
+    at: 2026-12-11T17:55:00Z
+    commit: 4980576
 sources:
   - id: plan-insert
     resource: repo:src/storage/oracle_schema_entry.cpp::OracleCatalog::PlanInsert
-    title: PhysicalOracleInsert planning with resolved schema and table names
+    title: PhysicalOracleInsert planning with resolved names and cached OracleColumnMetadata
   - id: phys-insert
     resource: repo:src/storage/oracle_insert.cpp::PhysicalOracleInsert
-    title: Sink, Combine, Finalize, and GetDataInternal physical operator methods
-  - id: oracle-write
-    resource: repo:src/storage/oracle_write.cpp::OracleWriteGlobalState::Sink
-    title: UnifiedVectorFormat transposition, decimal text float binding, OCIDate binding, and rollback safety
+    title: Off-lock Sink formatting, Finalize commit fusion, and GetDataInternal cardinality
+  - id: write-prepare
+    resource: repo:src/storage/oracle_write.cpp::OracleWritePrepareChunk
+    title: Pre-computed OracleWriteColumnPlan formatting via direct UnifiedVectorFormat reads
+  - id: write-sink
+    resource: repo:src/storage/oracle_write.cpp::OracleWriteSinkFormatted
+    title: Cross-chunk buffering, column-selective rebind, OCIDateTimeConstruct, and async double buffering
+  - id: write-finalize
+    resource: repo:src/storage/oracle_write.cpp::OracleWriteFinalize
+    title: Final-batch OCI_COMMIT_ON_SUCCESS fusion, worker join, and statement-atomic rollback
 ---
 
 # DuckDB Write Pipeline: Sink, Combine & Finalize
 
 <!-- truth: start -->
-- Route `INSERT INTO` through `OracleCatalog::PlanInsert` (`src/storage/oracle_schema_entry.cpp`) into `PhysicalOracleInsert` (`src/storage/oracle_insert.cpp`), passing the resolved `oracle_table.GetSchemaName()` and `oracle_table.GetTableName()` so cross-schema and synonym targets resolve accurately[^plan-insert][^phys-insert].
-- Normalize input columns in `OracleWriteGlobalState::Sink` (`src/storage/oracle_write.cpp`) via `col_vec.ToUnifiedFormat(vdata)`, bind `FLOAT`/`DOUBLE` writes to `NUMBER`/`FLOAT` as `SQLT_CHR` shortest decimal text via `duckdb_fmt::format` (`SQLT_BDOUBLE` for `BINARY_FLOAT`/`BINARY_DOUBLE`), bind `DATE` via 7-byte `OCIDate` (`SQLT_ODT`), and call `chunk.SetChildCardinality(1)` in `PhysicalOracleInsert::GetDataInternal`[^phys-insert][^oracle-write].
-- Roll back uncommitted batches via `OCITransRollback` if any `Sink` batch fails prior to `OracleWriteFinalize` (`OCITransCommit`) so partial writes never leak into pooled connections[^oracle-write].
+- `OracleCatalog::PlanInsert` passes resolved `GetSchemaName()`, `GetTableName()`, and cached `OracleTableEntry::GetColumnMetadata()` into `PhysicalOracleInsert` and `OracleWriteBindData`, skipping per-`INSERT` `all_tab_columns` and `all_vec_columns` round-trips[^plan-insert][^phys-insert].
+- `PrepareOracleWriteBindData` pre-computes `OracleWriteColumnPlan` per column, passes `query` directly to `PrepareOCIStatement` with zero copy, and binds temporal columns via bare `:N` placeholders using `OCIDateTimeArray` and `OCIDateTimeConstruct` instead of `TO_TIMESTAMP` SQL wrappers[^write-prepare][^write-sink].
+- `PhysicalOracleInsert::Sink` formats rows off-lock in `OracleInsertLocalState` (`OracleWritePrepareChunk`) using hoisted column-kind switches and `UnifiedVectorFormat`, then stages rows in `OracleWriteSinkFormatted` with geometric `64B..65535B` buffer growth and column-selective `OCIBindByPos`/`OCIBindArrayOfStruct` rebind[^phys-insert][^write-prepare][^write-sink].
+- `OracleWriteGlobalState` buffers partial chunks across `Sink()` calls up to `max_batch_size` (`oracle_array_size`), activates double-buffered async execution (`submitted_batches >= 2`) with a dedicated worker `OCIError`, fuses the final batch with `OCI_COMMIT_ON_SUCCESS` in `OracleWriteFinalize` (-1 RTT per `INSERT`), and calls `chunk.SetChildCardinality(1)` in `GetDataInternal`[^phys-insert][^write-sink][^write-finalize].
 <!-- truth: end -->
 
-DuckDB executes `INSERT INTO` queries using a physical pipeline sink pattern. When an Oracle table is the target of an insert, `OracleCatalog::PlanInsert` (`src/storage/oracle_schema_entry.cpp`) returns an instance of `PhysicalOracleInsert` (`src/storage/oracle_insert.cpp`), which implements DuckDB's `PhysicalOperator` sink interface[^plan-insert][^phys-insert].
+DuckDB runs `INSERT INTO` queries through its `PhysicalOperator` sink pipeline. When targeting an attached Oracle table, `OracleCatalog::PlanInsert` (`src/storage/oracle_schema_entry.cpp`) constructs a `PhysicalOracleInsert` (`src/storage/oracle_insert.cpp`) seeded with cached column metadata[^plan-insert][^phys-insert].
 
 ## Pipeline Architecture
 
 ```
-PhysicalPlan: LogicalInsert -> PhysicalOracleInsert
+PhysicalPlan: LogicalInsert -> PhysicalOracleInsert (with cached OracleColumnMetadata)
                                        |
     +----------------------------------+----------------------------------+
     |                                                                     |
     v                                                                     v
 1. GetGlobalSinkState(context)                               2. GetLocalSinkState(context)
-   - OracleInsertGlobalState                                    - OracleInsertLocalState
-   - Shared connection & statement                              - Lightweight local sink state
-   - atomic insert_count counter
+   - OracleWriteBindData + OracleWriteColumnPlan                - OracleInsertLocalState
+   - TryResolveWriteMetadataFromCache (0 metadata RTTs)         - OracleWriteLocalState
+   - PrepareOCIStatement (zero-copy SQL, bare :N binds)         - Per-thread formatted columns
+   - OracleWriteGlobalState (2 buffer_sets, worker_errhp)
     |                                                                     |
     +----------------------------------+----------------------------------+
                                        |
                                        v
 3. Sink(ExecutionContext, DataChunk, OperatorSinkInput)
-   - Ingests DataChunk batch (up to 2048 tuples)
-   - Transposes column vectors into OCI array bind buffers
-   - Executes OCIStmtExecute with iters=chunk.size()
+   - Off-lock OracleWritePrepareChunk -> UnifiedVectorFormat into OracleWriteLocalState
+   - OracleWriteSinkFormatted (under sink_lock):
+     - Cross-chunk accumulation up to max_batch_size (oracle_array_size)
+     - Geometric 64B..65535B EnsureColumnCapacity + column-selective OCIBind* rebind
+     - Flush full buffer_sets[0|1]; async worker thread when submitted_batches >= 2
    - Returns SinkResultType::NEED_MORE_INPUT
                                        |
                                        v
 4. Combine(ExecutionContext, OperatorSinkCombineInput)
-   - Completes sink thread execution
    - Returns SinkCombineResultType::FINISHED
                                        |
                                        v
 5. Finalize(Pipeline, Event, ClientContext, OperatorSinkFinalizeInput)
-   - Calls OCITransCommit via OracleWriteGlobalState::Finalize
-   - Flushes remaining pending batches and closes statement
-   - Returns SinkFinalizeType::READY
+   - OracleWriteFinalize -> WaitForAsyncWorkerLocked(true)
+   - Flushes final staged rows with OCI_COMMIT_ON_SUCCESS (-1 RTT)
+   - Falls back to OCITransCommit only when zero staged rows remain
+   - GetDataInternal sets chunk.SetChildCardinality(1)
 ```
 
-## State Management
+## Cached Metadata & Pre-Computed Column Plans
 
-```cpp
-class OracleInsertGlobalState : public GlobalSinkState {
-public:
-    explicit OracleInsertGlobalState(unique_ptr<OracleWriteGlobalState> write_state_p)
-        : write_state(std::move(write_state_p)), insert_count(0), returned(false) {}
+1. **Zero-RTT Metadata Resolution**: `OracleCatalog::PlanInsert` passes `oracle_table.GetColumnMetadata()` into `PhysicalOracleInsert`, which copies it into `OracleWriteBindData::cached_column_metadata`[^plan-insert][^phys-insert]. `TryResolveWriteMetadataFromCache` resolves `oracle_types`, `bind_types`, and `charset_forms` without querying `all_tab_columns` or `all_vec_columns`.
+2. **Pre-Computed `OracleWriteColumnPlan`**: `BuildOracleWriteColumnPlans` classifies every column once per `INSERT` into an `OracleWriteColumnKind` (`INT64_BINARY`, `DOUBLE_BINARY`, `DATE_BINARY`, `DATETIME_BINARY`, `DIRECT_STRING_BYTES`, `FLOAT_DECIMAL_TEXT`, `DECIMAL_TEXT`, `VECTOR_TEXT`, `GENERIC_TEXT`) along with `bind_type`, `datetime_dtype`, `charset_form`, and vector metadata[^write-prepare].
+3. **Zero-Copy Statement Preparation**: `OracleWriteGlobalState` passes the generated `INSERT` `query` directly to `PrepareOCIStatement` (using `sql.c_str()`/`query.data()` without copying) and applies `OCI_ATTR_CALL_TIMEOUT`[^write-sink].
 
-    unique_ptr<OracleWriteGlobalState> write_state;
-    std::atomic<idx_t> insert_count {0};
-    bool returned = false;
-};
+## Off-Lock Formatting & Direct `UnifiedVectorFormat` Reads
 
-class OracleInsertLocalState : public LocalSinkState {};
-```
+`PhysicalOracleInsert::Sink` calls `OracleWritePrepareChunk` on `OracleInsertLocalState::write_local_state` before acquiring `sink_lock`[^phys-insert][^write-prepare]. Hoisted per-column switches iterate directly over `UnifiedVectorFormat` buffers without per-row `Value` allocation on hot paths:
 
-## Vector-to-Buffer Transposition (`UnifiedVectorFormat`)
+- **Binary Numerics & Dates**: `INT64_BINARY` (`SQLT_INT`), `DOUBLE_BINARY` (`SQLT_BDOUBLE` for `BINARY_FLOAT`/`BINARY_DOUBLE`), and `DATE_BINARY` (7-byte `OCIDate`, `SQLT_ODT`) copy directly into typed column arrays[^write-prepare].
+- **ADR-002 Float-to-`NUMBER` Decimal Text**: `FLOAT_DECIMAL_TEXT` binds `FLOAT`/`DOUBLE` targeting Oracle `NUMBER` or `FLOAT` as `SQLT_CHR` shortest round-trip decimal text via `duckdb_fmt::format`, rejecting `NaN` and `Infinity`[^write-prepare].
+- **Direct `DECIMAL` & `VECTOR` Formatting**: `DECIMAL_TEXT` formats `INT16`/`INT32`/`INT64`/`INT128` physical decimals directly. `VECTOR_TEXT` reads `LIST` and `ARRAY` vectors directly via `UnifiedVectorFormat` into Oracle `VECTOR` text payloads while validating dimensions and element formats[^write-prepare].
+- **Binary `OCIDateTime` Binds**: `DATETIME_BINARY` stores `timestamp_t` values locally and populates pre-allocated `OCIDateTimeArray` descriptors via `OCIDateTimeConstruct` during staging (`SQLT_TIMESTAMP`, `SQLT_TIMESTAMP_TZ`, or `SQLT_TIMESTAMP_LTZ` with `"+00:00"` for zoned types)[^write-sink]. Generated SQL uses bare `:N` placeholders, removing the server-side `TO_TIMESTAMP` SQL wrapper.
+- **Direct String & Blob Bytes**: `DIRECT_STRING_BYTES` reads `string_t::GetData()` and `GetSize()` directly, enforces the `65535`-byte `ub2` limit, and sets `OCI_ATTR_CHARSET_FORM = SQLCS_NCHAR` with `OCI_CHARSET_AL32UTF8` for national character columns[^write-prepare][^write-sink].
 
-In `OracleWriteGlobalState::Sink` (`src/storage/oracle_write.cpp`), DuckDB's column vectors are normalized via `UnifiedVectorFormat` (`chunk.data[col_idx].ToUnifiedFormat(unified_formats[col_idx])`) and transposed into OCI array bind buffers without per-row `Value` allocation on hot paths[^oracle-write]:
+## Cross-Chunk Buffering, Selective Rebind & Async Double Buffering
 
-1. **Numeric Vectors**: Fixed-width integers targeting `BIGINT` (`TINYINT`, `SMALLINT`, `INTEGER`, `BIGINT`, `UTINYINT`, `USMALLINT`, `UINTEGER`) read via `UnifiedVectorFormat::GetData<T>(vdata)[idx]` into `int64_t` (`SQLT_INT`). Floating-point (`FLOAT`, `DOUBLE`) values bind via `SQLT_CHR` shortest round-trip decimal text (`duckdb_fmt::format`, rejecting `NaN`/`Infinity`) when targeting Oracle `NUMBER` or `FLOAT`, and retain binary `double` (`SQLT_BDOUBLE`) binding for `BINARY_FLOAT`/`BINARY_DOUBLE`.
-2. **Date & Timestamp Vectors**: Oracle `DATE` columns convert `date_t` or `timestamp_t` values directly into 7-byte `OCIDate` structs bound with `SQLT_ODT`, while `TIMESTAMP`, `TIMESTAMP WITH TIME ZONE`, and `TIMESTAMP WITH LOCAL TIME ZONE` columns format canonical strings wrapped in `TO_TIMESTAMP(:b, 'YYYY-MM-DD HH24:MI:SS.FF')` under session `TIME_ZONE = '+00:00'`[^oracle-write].
-3. **Zero-Copy String, Spatial & Vector Columns**: `VARCHAR` and `BLOB` vectors read `string_t` slices directly via `s.GetData()` and `s.GetSize()` without intermediate `std::string` allocation, validate against `NumericLimits<ub2>::Maximum()` (`65535` bytes), and copy into contiguous stride buffers.
-4. **Validity Check**: For each row `r` in the batch (`idx = vdata.sel->get_index(offset + r)`):
-   ```cpp
-   if (!vdata.validity.RowIsValid(idx)) {
-       ind_vec[r] = -1;
-       len_vec[r] = 0;
-   } else {
-       ind_vec[r] = 0;
-   }
-   ```
-5. **Execution & Source Cardinality**: `OCIStmtExecute` executes `iters = batch_rows` with `OCI_DEFAULT` inside a mutex-serialized write lock, and `PhysicalOracleInsert::GetDataInternal` sets `chunk.SetChildCardinality(1)` when returning the inserted row count[^phys-insert][^oracle-write].
+Inside `OracleWriteSinkFormatted` (`src/storage/oracle_write.cpp`), `OracleWriteGlobalState` owns two `OracleWriteBufferSet` instances (`buffer_sets[2]`) sized to `max_batch_size` (`OracleEffectiveArraySize(settings)`)[^write-sink]:
 
-## Finalization & Statement-Atomic Transaction Commit
+- **Cross-Chunk Partial Accumulation**: Small incoming `DataChunk` inputs accumulate across `Sink()` calls in `buffer_sets[active_buffer_idx]` until `staged_rows == max_batch_size` before flushing to Oracle[^write-sink].
+- **Geometric Growth & Column-Selective Rebind**: Text buffers start at `64` bytes (`OracleWriteInitialBufferSize`) and grow geometrically in `EnsureColumnCapacity` up to `65535` bytes while preserving already staged rows[^write-sink]. `BindBufferSetIfNeeded` tracks per-column `needs_rebind` and re-invokes `OCIBindByPos`/`OCIBindArrayOfStruct` only for grown columns (or when swapping buffer sets).
+- **Double-Buffered Async Multi-Batch Execution**: Once `submitted_batches >= 2` on `OCI_DEFAULT` flushes, `FlushBufferSet` allocates a dedicated `worker_errhp` (`OCIHandlePtr<OCIError>`), starts `AsyncWorkerLoop`, dispatches `OCIStmtExecute` on the background thread, and flips `active_buffer_idx` so staging continues on the alternate buffer set[^write-sink]. Tables containing `OCIDateTime` columns wait for the worker before mutating shared OCI session descriptors.
 
-`PhysicalOracleInsert::Finalize` commits the active transaction on the service context[^phys-insert]:
-```cpp
-SinkFinalizeType PhysicalOracleInsert::Finalize(Pipeline &pipeline, Event &event, ClientContext &context,
-                                               OperatorSinkFinalizeInput &input) const {
-    auto &gstate = input.global_state.Cast<OracleInsertGlobalState>();
-    OracleWriteFinalize(*gstate.write_state); // Issues OCITransCommit
-    return SinkFinalizeType::READY;
-}
-```
-If any sink operation throws an exception before `Finalize` completes, `OCITransRollback` is explicitly invoked on the active service context so uncommitted partial batches never leak into pooled connections[^oracle-write].
+## Final-Batch Commit Fusion, Rollback & Source Cardinality
+
+`PhysicalOracleInsert::Finalize` calls `OracleWriteFinalize` (`FinalizeAndCommit`)[^phys-insert][^write-finalize]:
+
+1. **Worker Join & Error Check**: `WaitForAsyncWorkerLocked(true)` joins any in-flight background batch and rethrows any captured `worker_exception` before committing[^write-finalize].
+2. **Final-Batch `OCI_COMMIT_ON_SUCCESS` Fusion**: When staged rows remain in `buffer_sets[active_buffer_idx]`, `FinalizeAndCommit` flushes that final batch synchronously with `OCI_COMMIT_ON_SUCCESS`, saving one round-trip per `INSERT` and clearing connection dirty state[^write-finalize]. Explicit `OCITransCommit` runs only when prior full batches committed nothing yet and zero staged rows remain.
+3. **Statement-Atomic Rollback**: Any exception during `OracleWritePrepareChunk`, `OracleWriteSinkFormatted`, `AsyncWorkerLoop`, or `FinalizeAndCommit` invokes `RollbackUncommitted()`, which joins the worker without throwing, marks the connection unusable, and runs `OCITransRollback` so partial writes never leak into pooled connections[^phys-insert][^write-finalize]. Destructor teardown stops the worker thread via `StopAsyncWorkerNoThrow()` before rolling back or releasing `OCIDateTimeArray` and `stmthp`.
+4. **Source Cardinality**: `PhysicalOracleInsert::GetDataInternal` writes the atomic `insert_count` and calls `chunk.SetChildCardinality(1)` to keep DuckDB `v2.0.1` `VectorBuffer` sizes synchronized[^phys-insert].

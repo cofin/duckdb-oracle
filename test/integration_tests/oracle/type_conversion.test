@@ -717,6 +717,540 @@ FROM oracle_query(
 statement ok
 SELECT oracle_execute(oracle_type_conn(), 'DROP TABLE utf8_encoding_test')
 
+# Binary OCI scan defines: SQLT_BFLOAT, SQLT_BDOUBLE, and SQLT_NUM (all four DECIMAL widths)
+statement ok
+SELECT oracle_execute(oracle_type_conn(), '
+    BEGIN
+        EXECUTE IMMEDIATE ''DROP TABLE bin_num_fidelity'';
+    EXCEPTION
+        WHEN OTHERS THEN
+            IF SQLCODE <> -942 THEN
+                RAISE;
+            END IF;
+    END;
+')
+
+statement ok
+SELECT oracle_execute(oracle_type_conn(), '
+    CREATE TABLE bin_num_fidelity (
+        id NUMBER(10,0),
+        i64 NUMBER(18,0),
+        bflt BINARY_FLOAT,
+        bdbl BINARY_DOUBLE,
+        d4 NUMBER(4,2),
+        d9 NUMBER(9,2),
+        d18 NUMBER(18,4),
+        d38 NUMBER(38,0),
+        d38_10 NUMBER(38,10),
+        neg_scale NUMBER(10,-2),
+        overscale NUMBER(2,5),
+        u_num NUMBER
+    )
+')
+
+statement ok
+SELECT oracle_execute(oracle_type_conn(), '
+    INSERT INTO bin_num_fidelity VALUES (
+        1,
+        999999999999999999,
+        TO_BINARY_FLOAT(123.5),
+        TO_BINARY_DOUBLE(9876543.125),
+        99.99,
+        9999999.99,
+        99999999999999.9999,
+        12345678901234567890123456789012345678,
+        1234567890123456789012345678.1234567895,
+        123400,
+        0.00012,
+        9007199254740993
+    )
+')
+
+statement ok
+SELECT oracle_execute(oracle_type_conn(), '
+    INSERT INTO bin_num_fidelity VALUES (
+        2,
+        -999999999999999999,
+        TO_BINARY_FLOAT(-123.5),
+        TO_BINARY_DOUBLE(-9876543.125),
+        -99.99,
+        -9999999.99,
+        -99999999999999.9999,
+        -12345678901234567890123456789012345678,
+        -1234567890123456789012345678.1234567895,
+        -500,
+        -0.00045,
+        -0.5
+    )
+')
+
+statement ok
+SELECT oracle_execute(oracle_type_conn(), '
+    INSERT INTO bin_num_fidelity VALUES (
+        3,
+        0,
+        TO_BINARY_FLOAT(''-0.0''),
+        TO_BINARY_DOUBLE(''-0.0''),
+        0.00,
+        -0.00,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+    )
+')
+
+statement ok
+SELECT oracle_execute(oracle_type_conn(), '
+    INSERT INTO bin_num_fidelity VALUES (
+        4,
+        42,
+        BINARY_FLOAT_NAN,
+        BINARY_DOUBLE_INFINITY,
+        1.25,
+        12.34,
+        123.4567,
+        42,
+        1.5,
+        100,
+        0.00001,
+        1.25
+    )
+')
+
+statement ok
+SELECT oracle_execute(oracle_type_conn(), '
+    INSERT INTO bin_num_fidelity VALUES (
+        5, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL
+    )
+')
+
+statement ok
+SELECT oracle_execute(oracle_type_conn(), '
+    INSERT INTO bin_num_fidelity VALUES (
+        6,
+        7,
+        -BINARY_FLOAT_INFINITY,
+        -BINARY_DOUBLE_INFINITY,
+        2.50,
+        25.50,
+        250.0001,
+        7,
+        2.25,
+        200,
+        0.00002,
+        12345678901234567890123456789012345678
+    )
+')
+
+statement ok
+SELECT oracle_clear_cache();
+
+query TTTTTTTTTTT
+SELECT
+    typeof(i64),
+    typeof(bflt),
+    typeof(bdbl),
+    typeof(d4),
+    typeof(d9),
+    typeof(d18),
+    typeof(d38),
+    typeof(d38_10),
+    typeof(neg_scale),
+    typeof(overscale),
+    typeof(u_num)
+FROM ora_types.duckdb_test.bin_num_fidelity
+WHERE id = 1
+----
+DECIMAL(18,0)	FLOAT	DOUBLE	DECIMAL(4,2)	DECIMAL(9,2)	DECIMAL(18,4)	DECIMAL(38,0)	DECIMAL(38,10)	DECIMAL(12,0)	DECIMAL(5,5)	DOUBLE
+
+# All-valid batch (WHERE id <= 3) exercises ind_mask == 0 memcpy fast path
+query ITRRTTTTTTTT
+SELECT
+    id::INTEGER,
+    i64::VARCHAR,
+    bflt,
+    bdbl,
+    d4::VARCHAR,
+    d9::VARCHAR,
+    d18::VARCHAR,
+    d38::VARCHAR,
+    d38_10::VARCHAR,
+    neg_scale::VARCHAR,
+    overscale::VARCHAR,
+    u_num::VARCHAR
+FROM ora_types.duckdb_test.bin_num_fidelity
+WHERE id <= 3
+ORDER BY id
+----
+1	999999999999999999	123.5	9876543.125	99.99	9999999.99	99999999999999.9999	12345678901234567890123456789012345678	1234567890123456789012345678.1234567895	123400	.00012	9007199254740992.0
+2	-999999999999999999	-123.5	-9876543.125	-99.99	-9999999.99	-99999999999999.9999	-12345678901234567890123456789012345678	-1234567890123456789012345678.1234567895	-500	-.00045	-0.5
+3	0	0.0	0.0	0.00	0.00	0.0000	0	0.0000000000	0	.00000	0.0
+
+query ITRRTTTTTTTT
+SELECT
+    id::INTEGER,
+    i64::VARCHAR,
+    bflt,
+    bdbl,
+    d4::VARCHAR,
+    d9::VARCHAR,
+    d18::VARCHAR,
+    d38::VARCHAR,
+    d38_10::VARCHAR,
+    neg_scale::VARCHAR,
+    overscale::VARCHAR,
+    u_num::VARCHAR
+FROM oracle_query(
+    oracle_type_conn(),
+    'SELECT id, i64, bflt, bdbl, d4, d9, d18, d38, d38_10, neg_scale, overscale, u_num FROM bin_num_fidelity WHERE id <= 3 ORDER BY id'
+)
+----
+1	999999999999999999	123.5	9876543.125	99.99	9999999.99	99999999999999.9999	12345678901234567890123456789012345678	1234567890123456789012345678.1234567895	123400	.00012	9007199254740992.0
+2	-999999999999999999	-123.5	-9876543.125	-99.99	-9999999.99	-99999999999999.9999	-12345678901234567890123456789012345678	-1234567890123456789012345678.1234567895	-500	-.00045	-0.5
+3	0	0.0	0.0	0.00	0.00	0.0000	0	0.0000000000	0	.00000	0.0
+
+# Full-table scan exercises mixed-NULL indicators and NaN/+Inf/-Inf binary floats
+query IIIIIIIITTTT
+SELECT
+    id::INTEGER,
+    COALESCE(isnan(bflt), false)::INTEGER,
+    COALESCE(isinf(bflt) AND bflt < 0, false)::INTEGER,
+    COALESCE(isinf(bdbl) AND bdbl > 0, false)::INTEGER,
+    COALESCE(isinf(bdbl) AND bdbl < 0, false)::INTEGER,
+    (i64 IS NULL)::INTEGER,
+    (bflt IS NULL)::INTEGER,
+    (bdbl IS NULL)::INTEGER,
+    d4::VARCHAR,
+    d38::VARCHAR,
+    d38_10::VARCHAR,
+    overscale::VARCHAR
+FROM ora_types.duckdb_test.bin_num_fidelity
+ORDER BY id
+----
+1	0	0	0	0	0	0	0	99.99	12345678901234567890123456789012345678	1234567890123456789012345678.1234567895	.00012
+2	0	0	0	0	0	0	0	-99.99	-12345678901234567890123456789012345678	-1234567890123456789012345678.1234567895	-.00045
+3	0	0	0	0	0	0	0	0.00	0	0.0000000000	.00000
+4	1	0	1	0	0	0	0	1.25	42	1.5000000000	.00001
+5	0	0	0	0	1	1	1	NULL	NULL	NULL	NULL
+6	0	1	0	1	0	0	0	2.50	7	2.2500000000	.00002
+
+# 21-byte negative SQLT_NUM omitting trailing 0x66 (29 integer + 9 fractional digits = 20 mantissa bytes)
+query TT
+SELECT typeof(n21), n21::VARCHAR
+FROM oracle_query(
+    oracle_type_conn(),
+    'SELECT CAST(-12345678901234567890123456789.123456789 AS NUMBER(38,9)) AS n21 FROM DUAL'
+)
+----
+DECIMAL(38,9)	-12345678901234567890123456789.123456789
+
+# All oracle_number_as modes via oracle_query(...)
+statement ok
+SET oracle_number_as = 'DOUBLE';
+
+query ITT
+SELECT id::INTEGER, typeof(u_num), u_num::VARCHAR
+FROM oracle_query(
+    oracle_type_conn(),
+    'SELECT id, u_num FROM bin_num_fidelity WHERE id IN (1, 2, 3, 5) ORDER BY id'
+)
+----
+1	DOUBLE	9007199254740992.0
+2	DOUBLE	-0.5
+3	DOUBLE	0.0
+5	DOUBLE	NULL
+
+statement ok
+SET oracle_number_as = 'DECIMAL(38,0)';
+
+query ITT
+SELECT id::INTEGER, typeof(u_num), u_num::VARCHAR
+FROM oracle_query(
+    oracle_type_conn(),
+    'SELECT id, u_num FROM bin_num_fidelity WHERE id IN (1, 3, 5, 6) ORDER BY id'
+)
+----
+1	DECIMAL(38,0)	9007199254740993
+3	DECIMAL(38,0)	0
+5	DECIMAL(38,0)	NULL
+6	DECIMAL(38,0)	12345678901234567890123456789012345678
+
+statement ok
+SET oracle_number_as = 'DECIMAL(38,10)';
+
+query ITT
+SELECT id::INTEGER, typeof(u_num), u_num::VARCHAR
+FROM oracle_query(
+    oracle_type_conn(),
+    'SELECT id, u_num FROM bin_num_fidelity WHERE id IN (1, 2, 3, 5) ORDER BY id'
+)
+----
+1	DECIMAL(38,10)	9007199254740993.0000000000
+2	DECIMAL(38,10)	-0.5000000000
+3	DECIMAL(38,10)	0.0000000000
+5	DECIMAL(38,10)	NULL
+
+statement error
+SELECT u_num
+FROM oracle_query(oracle_type_conn(), 'SELECT u_num FROM bin_num_fidelity WHERE id = 6')
+----
+Invalid Input Error
+
+statement ok
+SET oracle_number_as = 'VARCHAR';
+
+query ITT
+SELECT id::INTEGER, typeof(u_num), u_num
+FROM oracle_query(
+    oracle_type_conn(),
+    'SELECT id, u_num FROM bin_num_fidelity WHERE id IN (1, 2, 3, 5, 6) ORDER BY id'
+)
+----
+1	VARCHAR	9007199254740993
+2	VARCHAR	-.5
+3	VARCHAR	0
+5	VARCHAR	NULL
+6	VARCHAR	12345678901234567890123456789012345678
+
+statement ok
+SET oracle_number_as = 'DOUBLE';
+
+statement ok
+SELECT oracle_execute(oracle_type_conn(), 'DROP TABLE bin_num_fidelity')
+
+# Binary SQLT_DAT and OCIDateTime decoding across pre-1970, microsecond, non-UTC offsets, and far-future
+statement ok
+SELECT oracle_execute(oracle_type_conn(), '
+    BEGIN
+        EXECUTE IMMEDIATE ''DROP TABLE bin_dt_fidelity'';
+    EXCEPTION
+        WHEN OTHERS THEN
+            IF SQLCODE <> -942 THEN
+                RAISE;
+            END IF;
+    END;
+')
+
+statement ok
+SELECT oracle_execute(oracle_type_conn(), '
+    CREATE TABLE bin_dt_fidelity (
+        id NUMBER(10,0),
+        d_col DATE,
+        ts_col TIMESTAMP(6),
+        tstz_col TIMESTAMP(6) WITH TIME ZONE,
+        tsltz_col TIMESTAMP(6) WITH LOCAL TIME ZONE
+    )
+')
+
+statement ok
+SELECT oracle_execute(oracle_type_conn(), '
+    INSERT INTO bin_dt_fidelity VALUES (
+        1,
+        DATE ''1900-01-01'',
+        TIMESTAMP ''1900-01-01 00:00:00.000001'',
+        TIMESTAMP ''2024-03-15 05:30:00.000001 +05:30'',
+        TIMESTAMP ''2024-03-15 05:30:00.000001 +05:30''
+    )
+')
+
+statement ok
+SELECT oracle_execute(oracle_type_conn(), '
+    INSERT INTO bin_dt_fidelity VALUES (
+        2,
+        TO_DATE(''1969-12-31 23:59:59'', ''YYYY-MM-DD HH24:MI:SS''),
+        TIMESTAMP ''1969-12-31 23:59:59.999999'',
+        TIMESTAMP ''1969-12-31 18:30:00.123456 -05:30'',
+        TIMESTAMP ''1969-12-31 18:30:00.123456 -05:30''
+    )
+')
+
+statement ok
+SELECT oracle_execute(oracle_type_conn(), '
+    INSERT INTO bin_dt_fidelity VALUES (
+        3,
+        DATE ''2024-02-29'',
+        TIMESTAMP ''2024-02-29 12:34:56.123456'',
+        TIMESTAMP ''2024-02-29 22:30:00.123456 -04:00'',
+        TIMESTAMP ''2024-02-29 22:30:00.123456 -04:00''
+    )
+')
+
+statement ok
+SELECT oracle_execute(oracle_type_conn(), '
+    INSERT INTO bin_dt_fidelity VALUES (
+        4,
+        DATE ''9999-12-31'',
+        TIMESTAMP ''9999-12-31 23:59:59.999999'',
+        TIMESTAMP ''2024-07-01 02:15:00.999999 +14:00'',
+        TIMESTAMP ''2024-07-01 02:15:00.999999 +14:00''
+    )
+')
+
+statement ok
+SELECT oracle_execute(oracle_type_conn(), '
+    INSERT INTO bin_dt_fidelity VALUES (
+        5,
+        TO_DATE(''1969-12-31 12:00:00'', ''YYYY-MM-DD HH24:MI:SS''),
+        TIMESTAMP ''1969-12-31 12:00:00.123456'',
+        TIMESTAMP ''1969-12-31 23:00:00.000001 +05:30'',
+        TIMESTAMP ''1969-12-31 23:00:00.000001 +05:30''
+    )
+')
+
+statement ok
+SELECT oracle_execute(oracle_type_conn(), '
+    INSERT INTO bin_dt_fidelity VALUES (6, NULL, NULL, NULL, NULL)
+')
+
+statement ok
+SELECT oracle_clear_cache();
+
+query ITTTT
+SELECT
+    id::INTEGER,
+    strftime(d_col, '%Y-%m-%d %H:%M:%S'),
+    strftime(ts_col, '%Y-%m-%d %H:%M:%S.%f'),
+    strftime(tstz_col, '%Y-%m-%d %H:%M:%S.%f'),
+    strftime(tsltz_col, '%Y-%m-%d %H:%M:%S.%f')
+FROM ora_types.duckdb_test.bin_dt_fidelity
+ORDER BY id
+----
+1	1900-01-01 00:00:00	1900-01-01 00:00:00.000001	2024-03-15 00:00:00.000001	2024-03-15 00:00:00.000001
+2	1969-12-31 23:59:59	1969-12-31 23:59:59.999999	1970-01-01 00:00:00.123456	1970-01-01 00:00:00.123456
+3	2024-02-29 00:00:00	2024-02-29 12:34:56.123456	2024-03-01 02:30:00.123456	2024-03-01 02:30:00.123456
+4	9999-12-31 00:00:00	9999-12-31 23:59:59.999999	2024-06-30 12:15:00.999999	2024-06-30 12:15:00.999999
+5	1969-12-31 12:00:00	1969-12-31 12:00:00.123456	1969-12-31 17:30:00.000001	1969-12-31 17:30:00.000001
+6	NULL	NULL	NULL	NULL
+
+query ITTTT
+SELECT
+    id::INTEGER,
+    strftime(d_col, '%Y-%m-%d %H:%M:%S'),
+    strftime(ts_col, '%Y-%m-%d %H:%M:%S.%f'),
+    strftime(tstz_col, '%Y-%m-%d %H:%M:%S.%f'),
+    strftime(tsltz_col, '%Y-%m-%d %H:%M:%S.%f')
+FROM oracle_query(
+    oracle_type_conn(),
+    'SELECT id, d_col, ts_col, tstz_col, tsltz_col FROM bin_dt_fidelity ORDER BY id'
+)
+----
+1	1900-01-01 00:00:00	1900-01-01 00:00:00.000001	2024-03-15 00:00:00.000001	2024-03-15 00:00:00.000001
+2	1969-12-31 23:59:59	1969-12-31 23:59:59.999999	1970-01-01 00:00:00.123456	1970-01-01 00:00:00.123456
+3	2024-02-29 00:00:00	2024-02-29 12:34:56.123456	2024-03-01 02:30:00.123456	2024-03-01 02:30:00.123456
+4	9999-12-31 00:00:00	9999-12-31 23:59:59.999999	2024-06-30 12:15:00.999999	2024-06-30 12:15:00.999999
+5	1969-12-31 12:00:00	1969-12-31 12:00:00.123456	1969-12-31 17:30:00.000001	1969-12-31 17:30:00.000001
+6	NULL	NULL	NULL	NULL
+
+statement ok
+SELECT oracle_execute(oracle_type_conn(), 'DROP TABLE bin_dt_fidelity')
+
+# Direct VECTOR ListVector::Reserve child buffer reads (fixed and flexible dimensions, all-valid and mixed-NULL)
+statement ok
+SELECT oracle_execute(oracle_type_conn(), '
+    BEGIN
+        EXECUTE IMMEDIATE ''DROP TABLE bin_vec_batch'';
+    EXCEPTION
+        WHEN OTHERS THEN
+            IF SQLCODE <> -942 THEN
+                RAISE;
+            END IF;
+    END;
+')
+
+statement ok
+SELECT oracle_execute(oracle_type_conn(), '
+    CREATE TABLE bin_vec_batch (
+        id NUMBER(10,0),
+        v_fixed VECTOR(3, FLOAT32),
+        v_flex VECTOR(*, FLOAT32)
+    )
+')
+
+statement ok
+SELECT oracle_execute(oracle_type_conn(), 'INSERT INTO bin_vec_batch VALUES (1, ''[1.0, 2.5, -3.25]'', ''[0.5, 1.5]'')')
+
+statement ok
+SELECT oracle_execute(oracle_type_conn(), 'INSERT INTO bin_vec_batch VALUES (2, ''[0.0, -0.5, 4.0]'', ''[0.5, -1.5, 2.0, 4.25]'')')
+
+statement ok
+SELECT oracle_execute(oracle_type_conn(), 'INSERT INTO bin_vec_batch VALUES (3, ''[1.25, 2.25, 3.25]'', ''[-3.0]'')')
+
+statement ok
+SELECT oracle_execute(oracle_type_conn(), 'INSERT INTO bin_vec_batch VALUES (4, ''[-1.0, -2.0, -3.0]'', ''[1.25, 2.5, 3.75, 5.0, 6.25]'')')
+
+statement ok
+SELECT oracle_execute(oracle_type_conn(), 'INSERT INTO bin_vec_batch VALUES (5, ''[8.0, 0.25, 0.75]'', ''[0.0, 0.25, 0.5]'')')
+
+statement ok
+SELECT oracle_execute(oracle_type_conn(), 'INSERT INTO bin_vec_batch VALUES (6, NULL, NULL)')
+
+statement ok
+SELECT oracle_clear_cache();
+
+# All-valid batch (WHERE id <= 5)
+query ITTII
+SELECT
+    id::INTEGER,
+    v_fixed,
+    v_flex,
+    len(v_fixed),
+    len(v_flex)
+FROM ora_types.duckdb_test.bin_vec_batch
+WHERE id <= 5
+ORDER BY id
+----
+1	[1.0, 2.5, -3.25]	[0.5, 1.5]	3	2
+2	[0.0, -0.5, 4.0]	[0.5, -1.5, 2.0, 4.25]	3	4
+3	[1.25, 2.25, 3.25]	[-3.0]	3	1
+4	[-1.0, -2.0, -3.0]	[1.25, 2.5, 3.75, 5.0, 6.25]	3	5
+5	[8.0, 0.25, 0.75]	[0.0, 0.25, 0.5]	3	3
+
+# Mixed-NULL full scan
+query ITTIIII
+SELECT
+    id::INTEGER,
+    v_fixed,
+    v_flex,
+    len(v_fixed),
+    len(v_flex),
+    (v_fixed IS NULL)::INTEGER,
+    (v_flex IS NULL)::INTEGER
+FROM ora_types.duckdb_test.bin_vec_batch
+ORDER BY id
+----
+1	[1.0, 2.5, -3.25]	[0.5, 1.5]	3	2	0	0
+2	[0.0, -0.5, 4.0]	[0.5, -1.5, 2.0, 4.25]	3	4	0	0
+3	[1.25, 2.25, 3.25]	[-3.0]	3	1	0	0
+4	[-1.0, -2.0, -3.0]	[1.25, 2.5, 3.75, 5.0, 6.25]	3	5	0	0
+5	[8.0, 0.25, 0.75]	[0.0, 0.25, 0.5]	3	3	0	0
+6	NULL	NULL	NULL	NULL	1	1
+
+query ITTII
+SELECT
+    id::INTEGER,
+    v_fixed,
+    v_flex,
+    (v_fixed IS NULL)::INTEGER,
+    (v_flex IS NULL)::INTEGER
+FROM oracle_query(
+    oracle_type_conn(),
+    'SELECT id, v_fixed, v_flex FROM bin_vec_batch'
+)
+ORDER BY id
+----
+1	[1.0, 2.5, -3.25]	[0.5, 1.5]	0	0
+2	[0.0, -0.5, 4.0]	[0.5, -1.5, 2.0, 4.25]	0	0
+3	[1.25, 2.25, 3.25]	[-3.0]	0	0
+4	[-1.0, -2.0, -3.0]	[1.25, 2.5, 3.75, 5.0, 6.25]	0	0
+5	[8.0, 0.25, 0.75]	[0.0, 0.25, 0.5]	0	0
+6	NULL	NULL	1	1
+
+statement ok
+SELECT oracle_execute(oracle_type_conn(), 'DROP TABLE bin_vec_batch')
+
 statement ok
 DETACH ora_types;
 
