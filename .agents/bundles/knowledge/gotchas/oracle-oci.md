@@ -11,8 +11,8 @@ generated:
   at: 2026-11-07T17:36:00Z
 verified:
   - by: agent:bb-learn
-    at: 2026-11-15T18:18:00Z
-    commit: 499ea2c
+    at: 2026-12-11T05:25:00Z
+    commit: 293c117
 sources:
   - id: oci-utils
     resource: repo:src/include/oracle_utils.hpp::CheckOCIOptionalAttributeORA24315
@@ -20,14 +20,20 @@ sources:
   - id: oracle-scan
     resource: repo:src/oracle_scan.cpp::OracleQueryFunction
     title: 65535-byte ub2 fetch buffer cap, indicator truncation check, and SetChildCardinality
+  - id: table-entry
+    resource: repo:src/storage/oracle_table_entry.cpp::OracleTableEntry::GetScanFunction
+    title: Zero-RTT attached table scan bind resolving GetVersionInfo before scan handle checkout
   - id: type-reg
     resource: repo:src/oracle_type_registry.cpp::OracleTypeRegistry::ResolveMetadata
     title: Unconstrained NUMBER mapping to LogicalType::DOUBLE
+  - id: buf-size
+    resource: repo:src/oracle_type_registry.cpp::ComputeOracleFetchBufferSize
+    title: Bounded SQLT_CHR and SQLT_BIN fetch buffer sizing
   - id: type-conv
     resource: repo:src/oracle_type_conversion.cpp::ParseTimestamp
     title: Timezone offset parsing for TIMESTAMP WITH [LOCAL] TIME ZONE
   - id: oracle-settings
-    resource: repo:src/oracle_settings.cpp::GetOracleSettings
+    resource: repo:src/oracle_connection_resolver.cpp::GetOracleSettings
     title: Per-ATTACH attach_overridden_keys preservation vs SettingScope::LOCAL
   - id: oracle-pushdown
     resource: repo:src/oracle_pushdown.cpp::ConstantToSQL
@@ -39,8 +45,8 @@ sources:
 <!-- truth: start -->
 - Wrap `OCI_ATTR_CALL_TIMEOUT` attribute calls in `CheckOCIOptionalAttributeORA24315` (`src/include/oracle_utils.hpp`) because OCI 23.x Instant Client can reject timeout attributes with `ORA-24315`[^oci-utils].
 - Check `ind == -2 || ind > 0` across all fetched rows and columns before checking `status == OCI_SUCCESS_WITH_INFO`, and on `OCI_SUCCESS_WITH_INFO` only fail when `OCIErrorCodeMatches(errhp, 1406)` (`ORA-01406`) so benign `ORA-24347` warnings are ignored[^oracle-scan].
-- Preserve per-`ATTACH` option overrides in `OracleSettings::attach_overridden_keys` unless `lookup.GetScope() == SettingScope::LOCAL` (`src/oracle_settings.cpp`), because `DBConfig::AddExtensionOption` populates `SettingScope::GLOBAL` defaults[^oracle-settings].
-- Resolve `state->GetVersionInfo()` in `OracleBindInternal` *before* acquiring `conn_handle` from `OracleConnectionManager` and preserve `version_detected` in `ClearCaches()` so `oracle_connection_limit = 1` never deadlocks on a second connection.
+- Preserve per-`ATTACH` option overrides in `OracleSettings::attach_overridden_keys` unless `lookup.GetScope() == SettingScope::LOCAL` (`src/oracle_connection_resolver.cpp`), because `DBConfig::AddExtensionOption` populates `SettingScope::GLOBAL` defaults[^oracle-settings].
+- Attached table scans use zero-RTT `OracleTableEntry::GetScanFunction` (`src/storage/oracle_table_entry.cpp`), calling `state->GetVersionInfo()` before `OracleInitGlobal` checks out a scan handle, and file-local `OracleBindInternal` (`src/oracle_scan.cpp`) resolves `GetVersionInfo()` before acquiring `conn_handle`; preserving `version_detected` in `ClearCaches()` prevents `oracle_connection_limit = 1` deadlocks[^table-entry][^oracle-scan].
 <!-- truth: end -->
 
 ## 1. ORA-24315 on OCI 23.x Instant Client
@@ -73,21 +79,21 @@ Oracle Instant Client relies on Linux kernel asynchronous I/O (`libaio`).
 
 ## 3. 64 KB (`65535`-Byte) Fetch Buffers & Indicator Truncation vs `ORA-24347`
 
-In `src/oracle_scan.cpp` and `src/storage/oracle_table_entry.cpp`[^oracle-scan]:
-- Regular `VARCHAR2` / `CHAR` columns size their `SQLT_STR` buffer from `OCI_ATTR_CHAR_SIZE` / `OCI_ATTR_DATA_SIZE` (`ub2` 2-byte attributes), while `CLOB`, `NCLOB`, `BLOB`, `JSON`, `XMLTYPE`, `SDO_UTIL.TO_WKTGEOMETRY(col)`, and `VECTOR_SERIALIZE(col RETURNING CLOB)` allocate the maximum `ub2` define capacity (`65535` bytes via `IsLargeOracleCategory`).
+In `src/oracle_scan.cpp`, `src/oracle_type_registry.cpp`, and `src/storage/oracle_table_entry.cpp`[^oracle-scan][^buf-size]:
+- `ComputeOracleFetchBufferSize` sizes `SQLT_CHR` and `SQLT_BIN` fetch buffers: `64` bytes for scalar non-strings (`NUMERIC`, `FLOATING`, `TEMPORAL`, `TIMESTAMP_TZ`, `TIMESTAMP_LTZ`, `INTERVAL`), `MaxValue(data_length, 64)` for `RAW`/`ROW_ID`, UTF-8-scaled `MaxValue(char_length * 4, data_length)` (with `64`-byte floor and `4000`-byte fallback) for `STANDARD` `VARCHAR2`/`CHAR`/`NVARCHAR2`/`NCHAR`, and the maximum `ub2` define capacity (`65535` bytes, `FP-OCI-02`) for `CLOB`, `NCLOB`, `BLOB`, `JSON`, `XMLTYPE`, `SDO_UTIL.TO_WKTGEOMETRY(col)`, and `VECTOR_SERIALIZE(col RETURNING CLOB)`.
 - During `OCIStmtFetch2`, `OracleQueryFunction` inspects `ind == -2 || ind > 0` across all fetched rows and columns *before* checking `status == OCI_SUCCESS_WITH_INFO`, and on `OCI_SUCCESS_WITH_INFO` only raises a truncation error if `OCIErrorCodeMatches(errhp, 1406)` (`ORA-01406`), ignoring benign `ORA-24347` warnings (NULL column in an aggregate function)[^oracle-scan].
 
 ## 4. Unconstrained NUMBER Mapping & Floating-Point Write Precision
 
 Oracle tables and expressions frequently declare numeric columns without precision or scale constraints (`col NUMBER` where `has_precision == false` and `has_scale == false`), or use `FLOAT(p)` (`scale == -127` in `ALL_TAB_COLUMNS` and OCI describe)[^type-reg]:
 - `OracleTypeRegistry::NumberLogicalType` maps `NUMBER(*, s)` (`s <= 38`) to `DECIMAL(38, s)`, negative-scale `NUMBER(p, -s)` (`p + s <= 38`) to `DECIMAL(p + s, 0)`, and overscaled `NUMBER(p, s > p)` (`s <= 38`) to `DECIMAL(s, s)`.
-- Unconstrained `NUMBER` (and out-of-range variants) resolve to `settings.number_as` (`oracle_number_as`, defaulting to `LogicalType::DOUBLE`), while `OracleBindInternal` sets `has_scale = false` whenever `OCI_ATTR_PRECISION == 0` so computed `oracle_query` expressions respect `oracle_number_as`, and `ResolveOciDescribe` keeps `SQLT_NUM`/`SQLT_VNU` with `scale == -127` as `DOUBLE` (`OCI FLOAT`).
+- Unconstrained `NUMBER` (and out-of-range variants) resolve to `settings.number_as` (`oracle_number_as`, defaulting to `LogicalType::DOUBLE`), while file-local `OracleBindInternal` sets `has_scale = false` whenever `OCI_ATTR_PRECISION == 0` so computed `oracle_query` expressions respect `oracle_number_as`, and `ResolveOciDescribe` keeps `SQLT_NUM`/`SQLT_VNU` with `scale == -127` as `DOUBLE` (`OCI FLOAT`).
 - Mapping `NUMBER` to `'VARCHAR'` disables predicate pushdown (`pushdown_eligible = false`).
 - On `INSERT INTO`, `OracleTypeRegistry::ResolveWrite` binds `FLOAT`/`DOUBLE` inputs as shortest round-trip decimal text (`SQLT_CHR` via `duckdb_fmt::format`) when targeting non-binary Oracle columns (`NUMBER`, `FLOAT`), rejecting `NaN`/`Infinity` while preserving `SQLT_BDOUBLE` for `BINARY_FLOAT`/`BINARY_DOUBLE`.
 
 ## 5. Timezone Handling on TSTZ / LTZ
 
-When fetching or writing `TIMESTAMP WITH TIME ZONE` or `TIMESTAMP WITH LOCAL TIME ZONE` columns as `SQLT_STR`[^type-conv]:
+When fetching or writing `TIMESTAMP WITH TIME ZONE` or `TIMESTAMP WITH LOCAL TIME ZONE` columns as `SQLT_CHR`[^type-conv]:
 - `OracleConnectionManager::CreateConnection` configures `TIME_ZONE = '+00:00'`, `NLS_TIMESTAMP_TZ_FORMAT = 'YYYY-MM-DD HH24:MI:SS.FFTZH:TZM'` (no space before `TZH:TZM`, required so DuckDB parses numeric offsets instead of treating them as named zones), and `NLS_NUMERIC_CHARACTERS = '.,'` in `ALTER SESSION SET`.
 - `ParseTimestamp` (`src/oracle_type_conversion.cpp`) calls `Timestamp::TryConvertTimestamp(slice.ptr, slice.len, result, true)` (`use_offset = true`) so UTC and numeric-offset timestamps normalize into UTC microseconds for DuckDB's `LogicalType::TIMESTAMP`, while session `TIME_ZONE = '+00:00'` ensures `TIMESTAMP WITH LOCAL TIME ZONE` and write-back `TO_TIMESTAMP` inserts preserve UTC instants independently of the client OS timezone[^type-conv].
 
@@ -114,6 +120,6 @@ In DuckDB `v2.0.0`, each `VectorBuffer` tracks its own element count (`vector.si
 
 ## 10. Single-Connection Pool (`oracle_connection_limit = 1`) & `GetVersionInfo()` Ordering
 
-In `OracleBindInternal` (`src/oracle_scan.cpp`), resolving `state->GetVersionInfo()` opens a short-lived metadata connection when `version_detected` is false.
+Resolving `state->GetVersionInfo()` opens a short-lived metadata connection when `version_detected` is false[^table-entry].
 - **Pitfall**: Calling `state->GetVersionInfo()` *after* checking out `conn_handle` from `OracleConnectionManager` deadlocks when `oracle_connection_limit = 1`, and resetting `version_detected = false` inside `OracleCatalogState::ClearCaches()` re-triggers that deadlock after `oracle_clear_cache()`.
-- **Resolution (`src/oracle_scan.cpp`, `src/storage/oracle_catalog.cpp`)**: Resolve `state->GetVersionInfo()` before acquiring `conn_handle` in `OracleBindInternal`, and preserve `version_detected` across `ClearCaches()`.
+- **Resolution (`src/storage/oracle_table_entry.cpp`, `src/oracle_scan.cpp`, `src/storage/oracle_catalog.cpp`)**: Attached catalog tables use zero-RTT `OracleTableEntry::GetScanFunction`, which builds `OracleBindData` from cached `OracleColumnMetadata` and calls `state->GetVersionInfo()` before `OracleInitGlobal` ever checks out a scan handle; standalone `oracle_scan` and `oracle_query` calls resolve `resolved.catalog_state->GetVersionInfo()` inside file-local `OracleBindInternal` before acquiring `conn_handle`, and `ClearCaches()` preserves `version_detected`[^table-entry][^oracle-scan].

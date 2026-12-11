@@ -11,7 +11,7 @@ planning_status: complete
 depends_on_chapters:
   - release-approval-and-main-v034
 replan_trigger: null
-current_task: "backport-and-release-v156:t01"
+current_task: backport-and-release-v156:t01
 planning_quality: standard
 planning_degraded_reason: null
 kind: Spec

@@ -2,14 +2,18 @@
 
 ## 2026-12-11
 
+- 2026-12-11 `sync`: Closed 0 task(s), recorded 18 commit(s), freed 0 claim(s), updated 4 file(s).
+- 2026-12-11 `sync`: Closed 0 task(s), recorded 0 commit(s), freed 0 claim(s), updated 4 file(s).
+- 2026-12-11 `sync`: Closed 0 task(s), recorded 0 commit(s), freed 0 claim(s), updated 4 file(s).
+- 2026-12-11 `sync`: Closed 0 task(s), recorded 0 commit(s), freed 0 claim(s), updated 2 file(s).
 - `plan` - Planned `encoding-reliability-and-cleanup` (3 chapters, 23 tasks covering Issue #50 UTF-8/`AL32UTF8`/`SQLCS_NCHAR`, binary integrity, statement caching, pool/catalog reliability, performance, tests, CI/docs/OKF sync) and `release-and-community-extensions-submission` (post-merge PR #52, `v0.3.4`/`v0.2.5`, and `duckdb/community-extensions` PR), and added the `cpp-code` skill and `cpp-code-reviewer` agent alongside updated Oracle OCI and DuckDB extension review checklists.
 - `migrate` - Upgraded `.agents/` bundle from OKF `v0.2` to `v0.3` (`okf_version: "0.3"`, `repo:` source URIs, `x-domain`/`x-scope` extension keys, inline `[^id]` citations without body definitions, `slow_check_targets: ["integration"]`), updated `AGENTS.md`, added `test/AGENTS.md`, aligned paired reviewer/specialist subagents (`preloadSkills` + `tools`), removed promoted research note `.agents/bundles/research/number-and-type-fidelity_20261115.md`, and synchronized docs to DuckDB `v2.0.1` (`8d78114e90`) / extension `v0.3.3` (`91fca40`).
 - `archive` - Archived `unconstrained-number` (Exact round-trip for Oracle NUMBER and related type fidelity) — 4 task(s) closed; removed from `specs/`.
 
 ## 2026-11-15
 
-- `learn` - Reconciled 4 completed, 0 stale claims, synced 1 spec(s).
-- `learn` - Completed `unconstrained-number` (`997a5d3`, `ceeb56a`, `2e98073`, `e4eca72`, `1309446`, `499ea2c`) fixing `FLOAT`/`DOUBLE` `SQLT_CHR` decimal writes, adding `oracle_number_as` and bounded `DECIMAL` rules, normalizing session `TIME_ZONE = '+00:00'` and `NLS_TIMESTAMP_TZ_FORMAT`, adding `ADR-002` and `type-fidelity-limitations.md`, and reconciling write-pipeline, OCI batch, harness, and `AGENTS.md` docs on `fix/unconstrained-number`.
+- `learn` - Synced 4 completed, 0 stale claims, synced 1 spec(s).
+- `learn` - Completed `unconstrained-number` (`997a5d3`, `ceeb56a`, `2e98073`, `e4eca72`, `1309446`, `499ea2c`) fixing `FLOAT`/`DOUBLE` `SQLT_CHR` decimal writes, adding `oracle_number_as` and bounded `DECIMAL` rules, normalizing session `TIME_ZONE = '+00:00'` and `NLS_TIMESTAMP_TZ_FORMAT`, adding `ADR-002` and `type-fidelity-limitations.md`, and syncing write-pipeline, OCI batch, harness, and `AGENTS.md` docs on `fix/unconstrained-number`.
 - `setup` - Aligned OKF v0.2 bundle (`normalized_setup_state`, `updated_bundle_index`, `updated_gitignore`).
 
 ## 2026-11-07
@@ -22,7 +26,7 @@
 
 ## 2026-10-22
 
-- `learn` - Refined user-facing documentation and synchronized OKF v0.2 bundle (`README.md`, `description.yml`, `CHANGELOG.md`, `CONTRIBUTING.md`, `SECURITY.md`, `docs/*`, `test/README.md`, `scripts/bump_duckdb_version.sh`) — Simplified prose, removed acronym-heavy lists and C++ symbol internals from user guides, added `[0.3.0]` release notes to `CHANGELOG.md`, moved the version table to the end of `docs/COMPATIBILITY.md` for `scripts/bump_duckdb_version.sh`, removed bogus `variegata:` vcpkg commit replacement in `scripts/bump_duckdb_version.sh`, and reconciled `oracle_prefetch_rows = 1024` / `oracle_array_size = 256` across OKF chapters.
+- `learn` - Refined user-facing documentation and synchronized OKF v0.2 bundle (`README.md`, `description.yml`, `CHANGELOG.md`, `CONTRIBUTING.md`, `SECURITY.md`, `docs/*`, `test/README.md`, `scripts/bump_duckdb_version.sh`) — Simplified prose, removed acronym-heavy lists and C++ symbol internals from user guides, added `[0.3.0]` release notes to `CHANGELOG.md`, moved the version table to the end of `docs/COMPATIBILITY.md` for `scripts/bump_duckdb_version.sh`, removed bogus `variegata:` vcpkg commit replacement in `scripts/bump_duckdb_version.sh`, and synced `oracle_prefetch_rows = 1024` / `oracle_array_size = 256` across OKF chapters.
 
 ## 2026-10-21
 

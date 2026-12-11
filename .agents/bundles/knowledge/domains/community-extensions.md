@@ -11,8 +11,8 @@ generated:
   at: 2026-12-11T00:36:00Z
 verified:
   - by: agent:bb-learn
-    at: 2026-12-11T00:36:00Z
-    commit: 91fca40
+    at: 2026-12-11T05:22:00Z
+    commit: 293c117
 sources:
   - id: desc-yml
     resource: repo:description.yml
@@ -21,7 +21,7 @@ sources:
     resource: repo:CMakeLists.txt
     title: Zero-SDK CMake build linking only against CMAKE_DL_LIBS
   - id: oci-api
-    resource: repo:src/oracle_oci_api.cpp::OCIInitClient
+    resource: repo:src/oracle_oci_api.cpp::EnsureOCILoaded
     title: Lazy runtime dlopen/LoadLibraryA OCI symbol resolution
   - id: bump-script
     resource: repo:scripts/bump_duckdb_version.sh
@@ -105,7 +105,7 @@ Community extension distribution runners execute inside clean, ephemeral contain
 ### 2. Lazy Runtime Dynamic Loading (`src/oracle_oci_api.cpp`)
 - Loading and installing the extension (`INSTALL oracle FROM community; LOAD oracle;`) succeeds with zero Oracle software on the host[^oci-api].
 - The upstream documentation pipeline (`generate_docs.yml` / `scripts/generate_md.sh`) executes `FORCE INSTALL oracle; LOAD oracle;` on a runner with no Oracle software. Any load-time dynamic linker dependency (`DT_NEEDED` on `libclntsh.so`) crashes documentation generation.
-- Resolving the Oracle Client occurs lazily when opening the first database connection (`OCIInitClient()`), scanning:
+- Resolving the Oracle Client occurs lazily when opening the first database connection (`EnsureOCILoaded()`), scanning:
   1. `OCI_LIB_DIR` environment variable
   2. `ORACLE_HOME/lib` or `ORACLE_HOME`
   3. System dynamic library search paths (`/usr/lib`, `/usr/local/lib`, `ldconfig`, `PATH`)

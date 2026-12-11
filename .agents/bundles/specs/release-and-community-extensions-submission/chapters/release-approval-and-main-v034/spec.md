@@ -10,7 +10,7 @@ state: planned
 planning_status: complete
 depends_on_chapters: []
 replan_trigger: null
-current_task: "release-approval-and-main-v034:t01"
+current_task: release-approval-and-main-v034:t01
 planning_quality: standard
 planning_degraded_reason: null
 kind: Spec

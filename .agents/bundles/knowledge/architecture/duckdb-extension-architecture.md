@@ -10,9 +10,9 @@ generated:
   by: flow/0.27.0
   at: 2026-11-07T17:36:00Z
 verified:
-  - by: agent:flow-setup
-    at: 2026-11-07T17:36:00Z
-    commit: 36539f3
+  - by: agent:bb-learn
+    at: 2026-12-11T05:26:00Z
+    commit: 293c117
 sources:
   - id: ext-entry
     resource: repo:src/oracle_extension.cpp::LoadInternal
@@ -40,7 +40,7 @@ sources:
 - `src/oracle_extension.cpp` uses `DUCKDB_CPP_EXTENSION_ENTRY(oracle, loader)` and `extension_config.cmake` invokes both `duckdb_extension_load(oracle)` and `duckdb_extension_statically_link(oracle)`[^ext-entry].
 - `OracleAttach` (`src/storage/oracle_storage_extension.cpp`) allocates a dedicated `make_shared_ptr<OracleCatalogState>` per `ATTACH` so concurrent attachments remain isolated[^storage-ext].
 - `OracleCatalog` and `OracleSchemaEntry` (`src/storage/oracle_schema_entry.cpp`) inherit directly from `duckdb::Catalog` and `duckdb::SchemaCatalogEntry` (`info.internal = false`, never `DuckCatalog`) and synchronize cached entries via `OracleCatalogState::cache_generation`[^catalog-state][^schema-entry].
-- `OracleTableEntry::LoadColumns` (`src/storage/oracle_table_entry.cpp`) loads column types, `NotNullConstraint`, and `ALL_TABLES.NUM_ROWS` (`estimated_row_count`) in a single round-trip and wires `TableFunction` optimizer callbacks (`get_bind_info`, `get_table_entry`, `cardinality`, `to_string`, `filter_prune`)[^table-entry].
+- `OracleTableEntry::LoadColumns` (`src/storage/oracle_table_entry.cpp`) loads column types, `NotNullConstraint`, and `ALL_TABLES.NUM_ROWS` (`estimated_row_count`) in one round-trip. `GetScanFunction` wires `projection_pushdown = true`, `filter_pushdown = false`, `pushdown_complex_filter = OraclePushdownComplexFilter`, and optimizer callbacks (`get_bind_info`, `get_table_entry`, `cardinality`, `to_string`)[^table-entry].
 <!-- truth: end -->
 
 DuckDB extensions dynamically extend the core database engine with custom storage backends, table functions, scalar functions, type systems, and authentication mechanisms without modifying upstream DuckDB binaries[^ext-entry].
@@ -119,11 +119,11 @@ DuckDB organizes attached databases into a tree of catalog objects with strict p
 
 2. **`OracleCatalog` & `OracleSchemaEntry` (`src/storage/oracle_schema_entry.cpp`)**[^schema-entry]:
    - `OracleCatalog` subclasses `duckdb::Catalog` directly (never `DuckCatalog`), overriding `LookupSchema`, `ScanSchemas`, `GetDefaultSchema`, `InMemory()`, `GetDBPath()` (redacting passwords via `RedactOracleConnectionString`), `GetDatabaseSize()`, and `PlanInsert` (passing resolved `oracle_table.GetSchemaName()` and `oracle_table.GetTableName()` to `PhysicalOracleInsert` for cross-schema and synonym-backed targets).
-   - `OracleSchemaEntry` subclasses `duckdb::SchemaCatalogEntry` directly with `info.internal = false` (so DuckDB system views `duckdb_schemas`, `duckdb_tables`, `duckdb_columns`, and `information_schema.*` include attached Oracle schemas and tables), overriding `LookupEntry`, `GetSimilarEntry` (scoring against `ListObjects` without triggering $N$ `all_tab_columns` queries), and `Scan` (skipping tables with unsupported column types via `unresolvable_entries` while keeping direct `LookupEntry` strict), and throwing clean `BinderException` diagnostics for unsupported DDL operations.
+   - `OracleSchemaEntry` subclasses `duckdb::SchemaCatalogEntry` directly with `info.internal = false`, exposing attached Oracle schemas and tables in `duckdb_schemas`, `duckdb_tables`, `duckdb_columns`, and `information_schema.*`. It overrides `LookupEntry`, `GetSimilarEntry` (scoring `ListObjects` without $N$ `all_tab_columns` queries), and `Scan` (skipping unsupported tables via `unresolvable_entries` while keeping `LookupEntry` strict). Unsupported DDL throws `BinderException`.
 
 3. **`OracleTableEntry` (`src/storage/oracle_table_entry.cpp`)**[^table-entry]:
    - Subclasses `duckdb::TableCatalogEntry`, loading column metadata, `NotNullConstraint` (`NULLABLE = 'N'`), and `ALL_TABLES.NUM_ROWS` (`estimated_row_count`) in a single round-trip via `LEFT JOIN all_tables` on `ALL_TAB_COLUMNS` (and enriching Oracle 23ai `VECTOR` columns from `ALL_VEC_COLUMNS` and spatial SRIDs from `ALL_SDO_GEOM_METADATA`).
-   - Overrides `GetScanFunction` to construct an `OracleBindData` with full column metadata, `original_types`, `estimated_row_count`, `table_entry = this`, and DuckDB 2.0 `TableFunction` optimizer callbacks (`get_bind_info = OracleGetBindInfo`, `get_table_entry = OracleGetTableEntry`, `cardinality = OracleCardinality`, `to_string = OracleToString`).
+   - Overrides `GetScanFunction` to build `OracleBindData` with column metadata, `original_types`, `estimated_row_count`, and `table_entry = this`. It wires `projection_pushdown = true`, `filter_pushdown = false`, `pushdown_complex_filter = OraclePushdownComplexFilter`, and optimizer callbacks (`get_bind_info`, `get_table_entry`, `cardinality`, `to_string`).
 
 ## 4. SecretManager Integration (`src/oracle_secret.cpp`)
 

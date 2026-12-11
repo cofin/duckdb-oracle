@@ -11,12 +11,15 @@ generated:
   at: 2026-11-07T17:36:00Z
 verified:
   - by: agent:bb-learn
-    at: 2026-11-15T18:18:00Z
-    commit: 499ea2c
+    at: 2026-12-11T05:16:06Z
+    commit: 293c117
 sources:
   - id: oracle-scan
     resource: repo:src/oracle_scan.cpp::OracleQueryFunction
     title: TableFunction scan execution, SetChildCardinality, and optimizer hooks
+  - id: oracle-functions
+    resource: repo:src/oracle_functions.cpp::RegisterOracleFunctions
+    title: TableFunction registration flags for oracle_scan and oracle_query
   - id: oracle-insert
     resource: repo:src/storage/oracle_insert.cpp::PhysicalOracleInsert::GetDataInternal
     title: Physical sink source output cardinality synchronization
@@ -34,7 +37,7 @@ sources:
 - Always call `output.SetChildCardinality(row_count)` (never `SetCardinalityUnsafe(row_count)`) after populating flat vectors via `FlatVector::GetDataMutable`, `FlatVector::SetNull`, or `StringVector::AddString`, because DuckDB `v2.0.0` `VectorOperations::IsNull` iterates over each `VectorBuffer`'s `v_size` rather than `DataChunk::size()`[^oracle-scan][^oracle-insert].
 - Use `FlatVector::GetDataMutable<T>`, `FlatVector::ValidityMutable`, `FlatVector::SetNull`, and `ListVector::GetEntryMutable` for writable vector access, and `col_vec.ToUnifiedFormat(vdata)` for arbitrary sink input vectors[^oracle-write].
 - Use `duckdb::Identifier` in `table_function_bind_t` (`vector<Identifier> &names`) and `Catalog::GetDefaultSchema()` (`optional<Identifier>`), and use `expr.GetExpressionClass()` / `expr.GetExpressionType()` / `expr.GetReturnType()` / `expr.GetAlias()` on `Expression` nodes[^oracle-pushdown].
-- Wire all DuckDB 2.0 `TableFunction` optimizer callbacks (`projection_pushdown`, `filter_pushdown`, `filter_prune`, `pushdown_complex_filter`, `get_bind_info`, `get_table_entry`, `cardinality`, `to_string`) on `oracle_scan`[^oracle-scan].
+- Wire DuckDB 2.0 `TableFunction` optimizer callbacks on `oracle_scan`, `oracle_query`, and catalog scans (`projection_pushdown = true`, `filter_pushdown = false`, `pushdown_complex_filter = OraclePushdownComplexFilter`, `get_bind_info`, `get_table_entry`, `cardinality`, `to_string`), routing all `WHERE` predicates through `OraclePushdownComplexFilter` and pruning unused columns via `BuildOutputColumnMapping` in `OracleInitGlobal`[^oracle-functions][^oracle-pushdown][^oracle-scan].
 <!-- truth: end -->
 
 DuckDB (`v2.0.0`) executes queries using a vectorized Morsel-driven pipeline where operators process batches of up to `STANDARD_VECTOR_SIZE` (`2048`) rows in `DataChunk` objects[^oracle-scan].
@@ -103,30 +106,31 @@ DuckDB (`v2.0.0`) executes queries using a vectorized Morsel-driven pipeline whe
   - `LogicalType::LIST(child_type)`: Variable-length list used for Oracle 23ai `VECTOR` columns (`FLOAT` or `DOUBLE` elements).
   - `LogicalType::GEOMETRY` / `LogicalType::GEOMETRY("EPSG:<srid>")`: Native DuckDB geometry type populated via WKT from `SDO_UTIL.TO_WKTGEOMETRY`.
 
-## TableFunction Registration & Optimizer Hooks (`src/oracle_scan.cpp`)
+## TableFunction Registration & Optimizer Hooks (`src/oracle_functions.cpp`)
+
+`RegisterOracleFunctions` (`src/oracle_functions.cpp`) registers `oracle_scan` and `oracle_query` with the same optimizer callbacks used by `OracleTableEntry::GetScanFunction` (`src/storage/oracle_table_entry.cpp`)[^oracle-functions]:
 
 ```cpp
-TableFunction oracle_scan("oracle_scan", {LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::VARCHAR},
-                          OracleQueryFunction, OracleScanBind, OracleInitGlobal);
-oracle_scan.projection_pushdown = true;
-oracle_scan.filter_pushdown = true;
-oracle_scan.filter_prune = true;
-oracle_scan.pushdown_complex_filter = OraclePushdownComplexFilter;
-oracle_scan.to_string = OracleToString;
-oracle_scan.cardinality = OracleCardinality;
-oracle_scan.get_bind_info = OracleGetBindInfo;
-oracle_scan.get_table_entry = OracleGetTableEntry;
+auto oracle_scan_func =
+    TableFunction("oracle_scan", {LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::VARCHAR},
+                  OracleQueryFunction, OracleScanBind, OracleInitGlobal, nullptr);
+oracle_scan_func.filter_pushdown = false;
+oracle_scan_func.pushdown_complex_filter = OraclePushdownComplexFilter;
+oracle_scan_func.projection_pushdown = true;
+oracle_scan_func.get_bind_info = OracleGetBindInfo;
+oracle_scan_func.get_table_entry = OracleGetTableEntry;
+oracle_scan_func.cardinality = OracleCardinality;
+oracle_scan_func.to_string = OracleToString;
 ```
 
 ### Optimizer & Execution Callbacks
 
-| Callback / Flag | Implementation (`src/oracle_scan.cpp`) | Purpose |
+| Callback / Flag | Implementation | Purpose |
 | :--- | :--- | :--- |
-| `projection_pushdown = true` | `OracleInitGlobal` | Projects only referenced columns in the generated Oracle `SELECT` list. |
-| `filter_pushdown = true` | `OraclePushdownFilterSet` | Pushes `TableFilterSet` constraints (`=`, `!=`, `<`, `<=`, `>`, `>=`, `IN`, `IS NULL`, `IS NOT NULL`) into Oracle SQL. |
-| `filter_prune = true` | `BuildOutputColumnMapping` | Maps `input.projection_ids` into `input.column_ids` so filter-only columns are omitted from the `SELECT` list and `OCIDefineByPos` buffers. |
-| `pushdown_complex_filter` | `OraclePushdownComplexFilter` | Extracts `LIKE`, `prefix`, `suffix`, `contains`, `IN`, and conjunction expressions into Oracle `WHERE` clauses. |
-| `get_bind_info` | `OracleGetBindInfo` | Returns `BindInfo(*bind_data.table_entry)` for catalog table scans or `BindInfo(ScanType::EXTERNAL)` for raw queries. |
-| `get_table_entry` | `OracleGetTableEntry` | Exposes `optional_ptr<CatalogEntry>(bind_data.table_entry)` to DuckDB optimizer rules (`LogicalGet::GetTable()`). |
-| `cardinality` | `OracleCardinality` | Returns `NodeStatistics(estimated_row_count)` populated from `ALL_TABLES.NUM_ROWS` during `OracleTableEntry::LoadColumns`. |
-| `to_string` | `OracleToString` | Surfaces `Table` / `Query` and pushed-down `Filters` in `EXPLAIN` plan output. |
+| `projection_pushdown = true` | `OracleInitGlobal` + `BuildOutputColumnMapping` (`src/oracle_scan.cpp`) | Maps `input.column_ids` and `input.projection_ids` so only referenced columns appear in the generated Oracle `SELECT` list and `OCIDefineByPos` buffers. |
+| `filter_pushdown = false` | `RegisterOracleFunctions` (`src/oracle_functions.cpp`) | Disables DuckDB table-filter pushdown so all `WHERE` predicates route through `pushdown_complex_filter` with unified Oracle SQL translation and fallback handling. |
+| `pushdown_complex_filter` | `OraclePushdownComplexFilter` (`src/oracle_pushdown.cpp`) | Extracts comparisons, `BETWEEN`, `IS [NOT] NULL`, `IN`, and `LIKE` (`~~`, `like_escape`, `prefix`, `suffix`, `contains`) into Oracle `WHERE` clauses while keeping unsupported expressions in `residual_expressions` for DuckDB local evaluation. |
+| `get_bind_info` | `OracleGetBindInfo` (`src/oracle_scan.cpp`) | Returns `BindInfo(*bind_data.table_entry)` for catalog table scans or `BindInfo(ScanType::EXTERNAL)` for raw queries. |
+| `get_table_entry` | `OracleGetTableEntry` (`src/oracle_scan.cpp`) | Exposes `optional_ptr<CatalogEntry>(bind_data.table_entry)` to DuckDB optimizer rules (`LogicalGet::GetTable()`). |
+| `cardinality` | `OracleCardinality` (`src/oracle_scan.cpp`) | Returns `NodeStatistics(estimated_row_count)` populated from `ALL_TABLES.NUM_ROWS` during `OracleTableEntry::LoadColumns`. |
+| `to_string` | `OracleToString` (`src/oracle_scan.cpp`) | Surfaces `Table` / `Query` and pushed-down `Filters` in `EXPLAIN` plan output. |

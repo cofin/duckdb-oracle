@@ -12,7 +12,7 @@ depends_on_chapters:
   - release-approval-and-main-v034
   - backport-and-release-v156
 replan_trigger: null
-current_task: "community-extensions-submission:t01"
+current_task: community-extensions-submission:t01
 planning_quality: standard
 planning_degraded_reason: null
 kind: Spec

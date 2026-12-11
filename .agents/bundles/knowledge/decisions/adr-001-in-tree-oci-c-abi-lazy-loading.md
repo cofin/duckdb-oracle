@@ -10,15 +10,15 @@ generated:
   by: flow/0.27.0
   at: 2026-11-07T17:36:00Z
 verified:
-  - by: agent:flow-setup
-    at: 2026-11-07T17:36:00Z
-    commit: 36539f3
+  - by: agent:bb-learn
+    at: 2026-12-11T05:26:00Z
+    commit: 293c117
 sources:
   - id: oci-hdr
     resource: repo:src/include/oracle_oci_api.hpp
-    title: In-tree OCI C ABI types, constants, and 22 function signatures
+    title: In-tree OCI C ABI types, constants, and 23 function signatures
   - id: oci-src
-    resource: repo:src/oracle_oci_api.cpp::OCIInitClient
+    resource: repo:src/oracle_oci_api.cpp::EnsureOCILoaded
     title: Thread-safe lazy dlopen/LoadLibraryA OCI symbol loader
   - id: cmake-lists
     resource: repo:CMakeLists.txt
@@ -28,9 +28,9 @@ sources:
 # ADR-001: In-Tree OCI C ABI Declarations & Lazy Runtime Dynamic Loading
 
 <!-- truth: start -->
-- Declare all OCI types, constants, and 22 function signatures in-tree in `src/include/oracle_oci_api.hpp` (`#pragma once`, never `#include <oci.h>`)[^oci-hdr].
+- Declare all OCI types, constants, and 23 function signatures in-tree in `src/include/oracle_oci_api.hpp` (`#pragma once`, never `#include <oci.h>`)[^oci-hdr].
 - Link `oracle_extension` and `oracle_loadable_extension` solely against `${CMAKE_DL_LIBS}` in `CMakeLists.txt` with zero build-time `DT_NEEDED` dependency on `libclntsh`[^cmake-lists].
-- Resolve `libclntsh.so` / `libclntsh.dylib` / `oci.dll` lazily via `std::call_once` in `OCIInitClient()` (`src/oracle_oci_api.cpp`) when the first Oracle connection is opened (`OracleConnectionManager::GetOrCreateEnv()`), so `INSTALL oracle FROM community; LOAD oracle;` and `make test-unit` succeed on hosts without Oracle Instant Client installed[^oci-src].
+- Resolve `libclntsh.so` / `libclntsh.dylib` / `oci.dll` lazily in `EnsureOCILoaded()` (`src/oracle_oci_api.cpp`) via atomic double-checked locking (`std::atomic<bool>` + `std::mutex`) on first connection (`OracleConnectionManager::GetOrCreateEnv()`). `INSTALL oracle FROM community; LOAD oracle;` and `make test-unit` succeed without Instant Client installed[^oci-src].
 <!-- truth: end -->
 
 ## Context
@@ -41,8 +41,8 @@ Any build-time requirement on `<oci.h>` or load-time dynamic linker dependency (
 
 ## Decision
 
-1. **In-Tree OCI C ABI Declarations (`src/include/oracle_oci_api.hpp`)**: Maintain minimal, stable C ABI type aliases (`OCIEnv`, `OCIError`, `OCISvcCtx`, `OCIServer`, `OCISession`, `OCIStmt`, `OCIBind`, `OCIDefine`, `OCIDate`, `sword`, `ub4`, `ub2`, `sb4`, `sb2`), status/attribute constants, and function declarations for the 22 OCI entrypoints used by `duckdb-oracle` directly in-tree[^oci-hdr].
-2. **Thread-Safe Lazy Runtime Symbol Resolution (`src/oracle_oci_api.cpp`)**: Link only against `${CMAKE_DL_LIBS}` in `CMakeLists.txt`[^cmake-lists]. On first call to `OCIInitClient()` (invoked by `OracleConnectionManager::GetOrCreateEnv()` and `OCIEnvCreate`), use `std::call_once` to search `OCI_LIB_DIR`, `ORACLE_HOME/lib`, `ORACLE_HOME`, and system loader paths via `dlopen`/`dlsym` (POSIX) or `LoadLibraryA`/`GetProcAddress` (Windows), binding all 22 function pointers atomically or throwing a descriptive `duckdb::IOException`[^oci-src].
+1. **In-Tree OCI C ABI Declarations (`src/include/oracle_oci_api.hpp`)**: Maintain minimal C ABI type aliases (`OCIEnv`, `OCIError`, `OCISvcCtx`, `OCIServer`, `OCISession`, `OCIStmt`, `OCIBind`, `OCIDefine`, `OCIDate`, `sword`, `ub4`, `ub2`, `sb4`, `sb2`), status/attribute constants, and declarations for all 23 OCI entrypoints directly in-tree[^oci-hdr].
+2. **Thread-Safe Lazy Runtime Symbol Resolution (`src/oracle_oci_api.cpp`)**: Link only against `${CMAKE_DL_LIBS}` in `CMakeLists.txt`[^cmake-lists]. On first call to `EnsureOCILoaded()` (invoked by `OracleConnectionManager::GetOrCreateEnv()` and OCI wrappers such as `OCIEnvNlsCreate`), acquire `g_oci_load_mutex` under atomic double-checked locking. Search `OCI_LIB_DIR`, `ORACLE_HOME/lib`, `ORACLE_HOME`, and system loader paths via `dlopen`/`dlsym` or `LoadLibraryA`/`GetProcAddress`, resolving all 23 function pointers or throwing `duckdb::IOException`[^oci-src].
 
 ## Rejected Alternatives
 
@@ -50,10 +50,10 @@ Any build-time requirement on `<oci.h>` or load-time dynamic linker dependency (
 | :--- | :--- |
 | Compile-time `<oci.h>` + `DT_NEEDED` linkage against `libclntsh` | Fails `duckdb/community-extensions` clean-runner compilation and crashes `LOAD oracle;` during `generate_docs.yml` when Instant Client is not installed on the host. |
 | Bundling Oracle Instant Client inside the extension binary | Oracle Instant Client is proprietary (~80–240 MB per platform) and cannot be statically linked or redistributed inside an MIT-licensed community extension binary. |
-| DPI-C (`odpi-c`) wrapper layer | Adds an extra abstraction layer over the 22 OCI functions already encapsulated by `OracleContext`, `OracleConnectionManager`, and `oracle_utils.hpp` without removing the runtime Instant Client requirement. |
+| DPI-C (`odpi-c`) wrapper layer | Adds an extra abstraction layer over the 23 OCI functions already encapsulated by `OracleContext`, `OracleConnectionManager`, and `oracle_utils.hpp` without removing the runtime Instant Client requirement. |
 
 ## Consequences
 
 - `make release`, `make debug`, `make lint`, `make test-unit`, and `INSTALL oracle FROM community; LOAD oracle;` execute with zero external Oracle SDK or runtime libraries installed.
-- Both DuckDB `2.0.0` (`main`, `v0.3.1`) and DuckDB `1.5.6` (`feat/duckdb-v1.5.6`) build cleanly in `duckdb/community-extensions`.
-- Adding a new OCI entrypoint requires declaring its C signature in `src/include/oracle_oci_api.hpp` and resolving its symbol in `src/oracle_oci_api.cpp::ResolveSymbols`.
+- Both DuckDB `2.0.1` (`main`, `v0.3.3`) and DuckDB `1.5.6` (`feat/duckdb-v1.5.6`) build in `duckdb/community-extensions`.
+- Adding a new OCI entrypoint requires declaring its C signature in `src/include/oracle_oci_api.hpp` and resolving its symbol in `src/oracle_oci_api.cpp::EnsureOCILoaded`.

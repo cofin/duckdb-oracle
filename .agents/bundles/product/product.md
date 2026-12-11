@@ -9,8 +9,8 @@ generated:
   at: 2026-12-11T00:36:00Z
 verified:
   - by: agent:bb-learn
-    at: 2026-12-11T00:36:00Z
-    commit: 91fca40
+    at: 2026-12-11T05:26:00Z
+    commit: 293c117
 sources:
   - id: desc-yml
     resource: repo:description.yml
@@ -19,7 +19,7 @@ sources:
     resource: repo:src/oracle_extension.cpp::LoadInternal
     title: DuckDB Oracle extension entrypoint and registration
   - id: oci-api
-    resource: repo:src/oracle_oci_api.cpp::OCIInitClient
+    resource: repo:src/oracle_oci_api.cpp::EnsureOCILoaded
     title: Lazy runtime OCI dynamic loader
 ---
 
@@ -29,7 +29,8 @@ sources:
 - `duckdb-oracle` (`v0.3.3`, targeting DuckDB `v2.0.1` on `main` and DuckDB `v1.5.6` on `feat/duckdb-v1.5.6`) is a native C++17 DuckDB extension providing direct read and write access to Oracle databases via the Oracle Call Interface (OCI)[^desc-yml][^ext-entry].
 - Uses in-tree OCI C ABI declarations and lazy runtime dynamic loading (`dlopen`/`LoadLibraryA`) so `INSTALL oracle FROM community; LOAD oracle;` requires zero build-time or load-time Oracle SDK dependencies, while supporting Oracle Instant Client 19c, 21c, and 23ai at connection time[^oci-api].
 - Supports DuckDB SecretManager (`TYPE oracle`) and `ATTACH '' AS ora (TYPE oracle, SECRET ...)` workflow for native catalog integration[^ext-entry].
-- Implements DuckDB 2.0 `TableFunction` optimizer callbacks (`get_bind_info`, `get_table_entry`, `cardinality` via single-round-trip `ALL_TABLES.NUM_ROWS`, and `to_string`), OCI Array Fetch and `UnifiedVectorFormat` Array Bind for batch reads/inserts, spatial data mapping (`SDO_GEOMETRY` -> DuckDB `GEOMETRY` with CRS), Oracle 23ai `VECTOR` support (`ARRAY`/`LIST`), Oracle 21c/23ai `JSON`, flashback queries (`AS OF SCN` / `AS OF TIMESTAMP`), schema auto-detection, synonym resolution, and filter/projection pushdown.
+- Implements DuckDB 2.0 `TableFunction` optimizer callbacks (`get_bind_info`, `get_table_entry`, `cardinality` via `ALL_TABLES.NUM_ROWS`, and `to_string`) plus OCI Array Fetch and `UnifiedVectorFormat` Array Bind for batch reads and inserts.
+- Supports `SDO_GEOMETRY` to DuckDB `GEOMETRY` with CRS, Oracle 23ai `VECTOR` (`ARRAY`/`LIST`), Oracle 21c/23ai `JSON`, flashback queries (`AS OF SCN` / `AS OF TIMESTAMP`), schema auto-detection, synonym resolution, and filter/projection pushdown.
 - Built for Linux (`x86_64`, `aarch64`), macOS (`arm64`), and Windows (`x86_64`)[^desc-yml].
 <!-- truth: end -->
 
