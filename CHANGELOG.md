@@ -2,6 +2,27 @@
 
 All notable changes to the DuckDB Oracle extension are documented in this file.
 
+## [0.3.4] - 2026-12-11
+
+### Added
+- **Binary OCI Transport**: Added native binary OCI define and bind paths (`SQLT_INT`, `SQLT_BFLOAT`, `SQLT_BDOUBLE`, `SQLT_NUM`, `SQLT_DAT`, `SQLT_TIMESTAMP`, `SQLT_TIMESTAMP_TZ`, `SQLT_TIMESTAMP_LTZ`) for scans and array writes, eliminating text formatting and parsing on supported numeric and temporal columns ([#52](https://github.com/cofin/duckdb-oracle/pull/52)).
+- **Optimizer Pushdown & Parallel Scans**: Registered `RegisterOracleOptimizerExtension` to push `LIMIT`/`OFFSET`, `ORDER BY`, `DISTINCT`, `COUNT(*)`, `OR`, and `NOT IN` predicates down to Oracle, and added parallel multi-connection scans over table partitions and `ROWID` ranges for large tables ([#52](https://github.com/cofin/duckdb-oracle/pull/52)).
+
+### Changed
+- **OCI Statement Caching & Write Throughput**: Enabled `OCI_STMT_CACHE` via `OCIStmtPrepare2`/`OCIStmtRelease`, removed redundant `OCI_DESCRIBE_ONLY` round-trips on attached tables, fused final write batch execution with `OCI_COMMIT_ON_SUCCESS`, and reduced idle pool health checks to sessions idle longer than 30 seconds ([#52](https://github.com/cofin/duckdb-oracle/pull/52)).
+- **Binary Session Collation**: Set `NLS_SORT = 'BINARY'` and `NLS_COMP = 'BINARY'` on every session so pushed-down string comparisons match DuckDB regardless of client locale ([#52](https://github.com/cofin/duckdb-oracle/pull/52)).
+- **Release Approval & Auto-Tagging**: Required manual approval on the `release` GitHub Environment before publishing releases ([#52](https://github.com/cofin/duckdb-oracle/pull/52)), and switched `auto-tag.yml` from a PAT to the built-in `GITHUB_TOKEN` with explicit `release-unsigned.yml` dispatch.
+
+### Fixed
+- **UTF-8 Text Independent of `NLS_LANG` ([#50](https://github.com/cofin/duckdb-oracle/issues/50))**: Created the OCI environment via `OCIEnvNlsCreate` with `AL32UTF8` for both the database and national character sets, propagated `OCI_ATTR_CHARSET_FORM = SQLCS_NCHAR` on `NCHAR`/`NVARCHAR2`/`NCLOB` defines and binds, emitted `N'...'` and `UNISTR('...')` literals for pushed-down national character filters, and switched text defines to `SQLT_CHR` with exact UTF-8 byte sizing ([#52](https://github.com/cofin/duckdb-oracle/pull/52)).
+- **Binary Payload Fidelity**: Preserved trailing `0x00` bytes on `BLOB`, `RAW`, and `LONG RAW` reads ([#52](https://github.com/cofin/duckdb-oracle/pull/52)).
+- **Catalog & Pool Reliability**: Isolated `V$INSTANCE` from `PRODUCT_COMPONENT_VERSION` for non-DBA version probes, preserved `ATTACH`-pinned `current_schema` across `oracle_clear_cache()`, honored `oracle_call_timeout_ms = 0`, guarded non-finite timestamps on binary date binds, and aligned `OracleBindData::Equals` across all scan fields ([#52](https://github.com/cofin/duckdb-oracle/pull/52)).
+
+## [0.3.3] - 2026-11-26
+
+### Changed
+- **DuckDB v2.0.1 Support**: Upgraded the DuckDB submodule, CI workflows, and release matrix to `v2.0.1` ([#49](https://github.com/cofin/duckdb-oracle/pull/49)).
+
 ## [0.3.2] - 2026-11-15
 
 ### Added

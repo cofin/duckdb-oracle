@@ -25,9 +25,6 @@ jobs:
         with:
           fetch-depth: 0
           submodules: true
-          # Use PAT for checkout to enable pushing workflow file changes
-          # GITHUB_TOKEN cannot modify files in .github/workflows/
-          token: ${{ secrets.WORKFLOW_UPDATE_TOKEN }}
 
       - name: Setup Python
         uses: actions/setup-python@v5
@@ -146,9 +143,14 @@ jobs:
         env:
           NEW_VERSION: ${{ steps.check.outputs.new_version }}
           CURRENT_VERSION: ${{ steps.check.outputs.current_version }}
-          # Use PAT for git operations involving workflow files
-          GITHUB_TOKEN: ${{ secrets.WORKFLOW_UPDATE_TOKEN }}
+          # Use PAT only when pushing workflow file changes
+          WORKFLOW_UPDATE_TOKEN: ${{ secrets.WORKFLOW_UPDATE_TOKEN }}
         run: |
+          if [ -z "$WORKFLOW_UPDATE_TOKEN" ]; then
+            echo "::error::WORKFLOW_UPDATE_TOKEN secret is required to push workflow file changes."
+            exit 1
+          fi
+
           BRANCH_NAME="feat/duckdb-v${NEW_VERSION}"
           
           git config --global user.name "GitHub Actions"
@@ -173,8 +175,12 @@ jobs:
           git add -A
           git commit -m "chore(deps): upgrade DuckDB to v${NEW_VERSION}"
           
-          # Force push to overwrite if it existed
-          git push origin "$BRANCH_NAME" --force
+          # Force push with PAT so workflow file changes are accepted
+          git config --local --unset-all http.https://github.com/.extraheader || true
+          AUTH_HEADER=$(printf 'x-access-token:%s' "$WORKFLOW_UPDATE_TOKEN" | base64 -w0)
+          echo "::add-mask::${AUTH_HEADER}"
+          git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${AUTH_HEADER}" \
+            push origin "$BRANCH_NAME" --force
           
           echo "branch_name=$BRANCH_NAME" >> "$GITHUB_OUTPUT"
           echo "branch_created=true" >> "$GITHUB_OUTPUT"
