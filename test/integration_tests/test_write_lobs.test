@@ -20,7 +20,8 @@ SELECT oracle_execute('ora', '
     CREATE TABLE write_lobs (
         id NUMBER PRIMARY KEY,
         val_clob CLOB,
-        val_blob BLOB
+        val_blob BLOB,
+        val_nclob NCLOB
     )
 ');
 
@@ -31,16 +32,30 @@ SELECT oracle_clear_cache();
 # We use repeat to generate a reasonably large string/blob (e.g. > 4k)
 # DuckDB repeat('a', 5000) -> 5000 chars.
 statement ok
-INSERT INTO ora.write_lobs (id, val_clob, val_blob)
+INSERT INTO ora.write_lobs (id, val_clob, val_blob, val_nclob)
 SELECT
-        1 as id, 
-        repeat('a', 5000) as val_clob, 
-        'ABC'::BLOB as val_blob
+        1 as id,
+        repeat('a', 5000) as val_clob,
+        'ABC'::BLOB as val_blob,
+        'large nclob' as val_nclob
 UNION ALL
 SELECT
-        2, 
-        'short', 
-        '\x00\x01\x02'::BLOB
+        2,
+        'short',
+        '\x00\x01\x02'::BLOB,
+        'short nclob'
+UNION ALL
+SELECT
+        3,
+        'ąśćżźęółć',
+        '\x01\x02\x00'::BLOB,
+        'ąśćżźęółć 😀🚀🎉'
+UNION ALL
+SELECT
+        4,
+        'zero-byte',
+        '\x00'::BLOB,
+        'ĄŚĆŻŹĘÓŁĆ'
 
 # Verify
 # We read back and check lengths/content
@@ -49,6 +64,8 @@ SELECT id FROM ora.write_lobs ORDER BY id;
 ----
 1
 2
+3
+4
 
 query I
 SELECT length(val_clob) FROM ora.write_lobs WHERE id=1;
@@ -59,6 +76,25 @@ query I
 SELECT val_blob FROM ora.write_lobs WHERE id=2;
 ----
 \x00\x01\x02
+
+query ITITT
+SELECT id::INTEGER, val_blob, octet_length(val_blob), val_clob, val_nclob
+FROM ora.write_lobs
+WHERE id IN (3, 4)
+ORDER BY id;
+----
+3	\x01\x02\x00	3	ąśćżźęółć	ąśćżźęółć 😀🚀🎉
+4	\x00	1	zero-byte	ĄŚĆŻŹĘÓŁĆ
+
+query II
+SELECT id::INTEGER, blob_len::INTEGER
+FROM oracle_query(
+    'ora',
+    'SELECT id, DBMS_LOB.GETLENGTH(val_blob) AS blob_len FROM write_lobs WHERE id IN (3, 4) ORDER BY id'
+);
+----
+3	3
+4	1
 
 # Cleanup
 statement ok

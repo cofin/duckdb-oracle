@@ -354,12 +354,206 @@ SELECT COUNT(*) FROM duckdb_schemas() WHERE database_name = 'ora_combined';
 statement ok
 DETACH ora_combined;
 
-# Test 20: Reset all settings to defaults
+# Test 20: Single-connection ATTACH and user_* vs all_* owner routing (current_schema 'SYS')
+statement ok
+SET oracle_connection_limit = 1;
+
+statement ok
+ATTACH '' AS ora_sys (TYPE oracle, SECRET oracle_meta_test, current_schema 'SYS');
+
+query I
+SELECT COUNT(*) FROM ora_sys.dual;
+----
+1
+
+statement ok
+DETACH ora_sys;
+
+statement ok
+SET oracle_connection_limit = 8;
+
+# Test 21: Cross-schema bulk OracleSchemaEntry::Scan() via all_* (DUCKDB_PARALLEL)
+statement ok
+CREATE OR REPLACE MACRO oracle_parallel_conn() AS 'duckdb_parallel/duckdb_parallel@//${ORACLE_HOST}:${ORACLE_PORT}/${ORACLE_SERVICE}';
+
+statement ok
+SELECT oracle_execute(oracle_parallel_conn(), '
+    BEGIN
+       EXECUTE IMMEDIATE ''DROP TABLE cross_schema_bulk_probe PURGE'';
+    EXCEPTION
+       WHEN OTHERS THEN
+          IF SQLCODE != -942 THEN
+             RAISE;
+          END IF;
+    END;
+')
+
+statement ok
+SELECT oracle_execute(oracle_parallel_conn(), 'CREATE TABLE cross_schema_bulk_probe (id NUMBER(10,0) NOT NULL, label VARCHAR2(20))')
+
+statement ok
+SELECT oracle_execute(oracle_parallel_conn(), 'GRANT SELECT ON duckdb_parallel.cross_schema_bulk_probe TO duckdb_test')
+
+statement ok
+SELECT oracle_clear_cache();
+
+statement ok
+ATTACH '' AS ora_other (TYPE oracle, SECRET oracle_meta_test, current_schema 'DUCKDB_PARALLEL');
+
+query I
+SELECT COUNT(*)
+FROM duckdb_tables()
+WHERE database_name = 'ora_other'
+  AND schema_name = 'DUCKDB_PARALLEL'
+  AND table_name = 'CROSS_SCHEMA_BULK_PROBE';
+----
+1
+
+query TT
+SELECT column_name, is_nullable
+FROM duckdb_columns()
+WHERE database_name = 'ora_other'
+  AND schema_name = 'DUCKDB_PARALLEL'
+  AND table_name = 'CROSS_SCHEMA_BULK_PROBE'
+ORDER BY column_index;
+----
+ID	false
+LABEL	true
+
+statement ok
+DETACH ora_other;
+
+statement ok
+SELECT oracle_execute(oracle_parallel_conn(), 'DROP TABLE cross_schema_bulk_probe PURGE')
+
+# Test 22: Session-user bulk OracleSchemaEntry::Scan() with NOT NULL, VECTOR, and mixed-case tables
+statement ok
+SELECT oracle_execute(oracle_test_conn(), '
+    BEGIN
+       EXECUTE IMMEDIATE ''DROP TABLE stats_not_null_probe PURGE'';
+    EXCEPTION
+       WHEN OTHERS THEN
+          IF SQLCODE != -942 THEN
+             RAISE;
+          END IF;
+    END;
+')
+
+statement ok
+SELECT oracle_execute(oracle_test_conn(), '
+    BEGIN
+       EXECUTE IMMEDIATE ''DROP TABLE meta_vec_bulk_probe PURGE'';
+    EXCEPTION
+       WHEN OTHERS THEN
+          IF SQLCODE != -942 THEN
+             RAISE;
+          END IF;
+    END;
+')
+
+statement ok
+SELECT oracle_execute(oracle_test_conn(), '
+    BEGIN
+       EXECUTE IMMEDIATE ''DROP TABLE "MixedCaseMeta" PURGE'';
+    EXCEPTION
+       WHEN OTHERS THEN
+          IF SQLCODE != -942 THEN
+             RAISE;
+          END IF;
+    END;
+')
+
+statement ok
+SELECT oracle_execute(oracle_test_conn(), 'CREATE TABLE stats_not_null_probe (id NUMBER(10,0) NOT NULL, label VARCHAR2(20))')
+
+statement ok
+SELECT oracle_execute(oracle_test_conn(), 'CREATE TABLE meta_vec_bulk_probe (id NUMBER(10,0) NOT NULL, emb VECTOR(3, FLOAT32))')
+
+statement ok
+SELECT oracle_execute(oracle_test_conn(), 'CREATE TABLE "MixedCaseMeta" (id NUMBER(10,0) NOT NULL, note VARCHAR2(20))')
+
+statement ok
+SELECT oracle_execute(oracle_test_conn(), 'INSERT INTO stats_not_null_probe VALUES (1, ''a'')')
+
+statement ok
+SELECT oracle_execute(oracle_test_conn(), 'INSERT INTO stats_not_null_probe VALUES (2, NULL)')
+
+statement ok
+SELECT oracle_clear_cache();
+
+statement ok
+ATTACH '' AS ora_bulk (TYPE oracle, SECRET oracle_meta_test);
+
+query T
+SELECT table_name
+FROM duckdb_tables()
+WHERE database_name = 'ora_bulk'
+  AND schema_name = 'DUCKDB_TEST'
+  AND table_name IN ('STATS_NOT_NULL_PROBE', 'META_VEC_BULK_PROBE', 'MixedCaseMeta')
+ORDER BY table_name;
+----
+META_VEC_BULK_PROBE
+MixedCaseMeta
+STATS_NOT_NULL_PROBE
+
+query TTTT
+SELECT table_name, column_name, data_type, is_nullable
+FROM duckdb_columns()
+WHERE database_name = 'ora_bulk'
+  AND schema_name = 'DUCKDB_TEST'
+  AND table_name IN ('STATS_NOT_NULL_PROBE', 'META_VEC_BULK_PROBE', 'MixedCaseMeta')
+ORDER BY table_name, column_index;
+----
+META_VEC_BULK_PROBE	ID	DECIMAL(10,0)	false
+META_VEC_BULK_PROBE	EMB	FLOAT[]	true
+MixedCaseMeta	ID	DECIMAL(10,0)	false
+MixedCaseMeta	NOTE	VARCHAR	true
+STATS_NOT_NULL_PROBE	ID	DECIMAL(10,0)	false
+STATS_NOT_NULL_PROBE	LABEL	VARCHAR	true
+
+# Test 23: Zero-RTT OracleTableEntry::GetStatistics() for NOT NULL vs nullable columns
+statement ok
+SELECT oracle_debug_reset_stats();
+
+query I
+SELECT COUNT(*) FROM ora_bulk.duckdb_test.stats_not_null_probe WHERE id IS NULL;
+----
+0
+
+query I
+SELECT oracle_debug_counter('fetch_calls')::INTEGER;
+----
+0
+
+query I
+SELECT COUNT(*) FROM ora_bulk.duckdb_test.stats_not_null_probe WHERE id IS NOT NULL;
+----
+2
+
+query I
+SELECT COUNT(*) FROM ora_bulk.duckdb_test.stats_not_null_probe WHERE label IS NULL;
+----
+1
+
+statement ok
+DETACH ora_bulk;
+
+statement ok
+SELECT oracle_execute(oracle_test_conn(), 'DROP TABLE stats_not_null_probe PURGE')
+
+statement ok
+SELECT oracle_execute(oracle_test_conn(), 'DROP TABLE meta_vec_bulk_probe PURGE')
+
+statement ok
+SELECT oracle_execute(oracle_test_conn(), 'DROP TABLE "MixedCaseMeta" PURGE')
+
+# Test 24: Reset all settings to defaults
 statement ok
 SET oracle_lazy_schema_loading = true;
 SET oracle_metadata_object_types = 'TABLE,VIEW,SYNONYM,MATERIALIZED VIEW';
 SET oracle_metadata_result_limit = 10000;
 SET oracle_use_current_schema = true;
+SET oracle_connection_limit = 8;
 
 # Cleanup
 statement ok

@@ -4,15 +4,11 @@ cmake-build-debug
 duckdb_unittest_tempdir/
 .DS_Store
 testext
-test/python/__pycache__/
 .Rhistory
 vcpkg_installed/
 vcpkg/buildtrees/
 vcpkg/packages/
 vcpkg/downloads/
-
-# Gemini Agent System 
-test_connection.test
 vcpkg
 
 # Gemini Agent System
@@ -24,7 +20,6 @@ GEMINI.md
 oracle_sdk/
 basic.zip
 sdk.zip
-test/unit_tests/test_integration_temp.test
 test/integration_tests/temp_running_test.test
 test/integration_temp.test
 .geminiignore
@@ -35,4 +30,5 @@ test/integration_temp.test
 
 *.db
 .agents/scratch/
-uv.toml
+.agents/runtime-leases/
+.npmrc

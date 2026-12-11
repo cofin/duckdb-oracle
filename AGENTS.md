@@ -1,15 +1,17 @@
 # AGENTS.md — `duckdb-oracle`
 
-Native C++17 DuckDB extension (`v0.3.2` on `main` targeting DuckDB `v2.0.0` LTS; `v0.2.4` on `feat/duckdb-v1.5.6` targeting DuckDB `v1.5.6`) providing direct read and write access to Oracle databases via in-tree OCI C ABI declarations and lazy runtime dynamic loading (`dlopen`/`LoadLibraryA`).
+Native C++17 DuckDB extension (`v0.3.3` on `main` targeting DuckDB `v2.0.1`; `v0.2.4` on `feat/duckdb-v1.5.6` targeting DuckDB `v1.5.6`) providing direct read and write access to Oracle databases via in-tree OCI C ABI declarations and lazy runtime dynamic loading (`dlopen`/`LoadLibraryA`).
 
 ## Context Pointers
 
-- **OKF v0.2 Bundle Root**: [.agents/bundles/index.md](.agents/bundles/index.md)
-- **Project Workflow & Verification Gates**: [.agents/bundles/knowledge/workflow.md](.agents/bundles/knowledge/workflow.md)
+- **OKF v0.3 Bundle Root**: [.agents/bundles/index.md](.agents/bundles/index.md)
+- **Project Workflow & Verification Checks**: [.agents/bundles/knowledge/workflow.md](.agents/bundles/knowledge/workflow.md)
 - **Knowledge Base Index**: [.agents/bundles/knowledge/index.md](.agents/bundles/knowledge/index.md)
+- **Testing Rules**: [test/AGENTS.md](test/AGENTS.md)
 - **Project-Local Skills & Subagents**: [.agents/skills/index.md](.agents/skills/index.md)
   - Oracle OCI (`OCI`): [.agents/skills/oracle-oci/SKILL.md](.agents/skills/oracle-oci/SKILL.md) | [.agents/skills/review-oracle-oci/SKILL.md](.agents/skills/review-oracle-oci/SKILL.md)
   - DuckDB Extension (`DDB`): [.agents/skills/duckdb-extension/SKILL.md](.agents/skills/duckdb-extension/SKILL.md) | [.agents/skills/review-duckdb-extension/SKILL.md](.agents/skills/review-duckdb-extension/SKILL.md)
+  - C++17 Code Quality (`CPP`): [.agents/skills/cpp-code/SKILL.md](.agents/skills/cpp-code/SKILL.md) | [.agents/skills/review-cpp-code/SKILL.md](.agents/skills/review-cpp-code/SKILL.md)
 
 ## Canonical Developer Commands
 
@@ -48,6 +50,7 @@ make bump-version bump=patch
 - **DuckDB 2.0 Vector Cardinality**: Always call `output.SetChildCardinality(count)` (never `SetCardinalityUnsafe(count)`) after mutating flat vectors via `FlatVector::GetDataMutable`, `FlatVector::SetNull`, or `StringVector::AddString`.
 - **RAII Handle & Pool Safety**: Keep `std::shared_ptr<OCIEnv> env_owner` as the first member of `OracleContext`, wrap statements in `OCIHandlePtr<OCIStmt>`, roll back uncommitted transactions (`OCITransRollback`) and check `OCIPing` on connection return, and never open nested metadata connections while holding a pooled connection when `oracle_connection_limit = 1`.
 - **Numeric & Timezone Fidelity**: Bind `FLOAT`/`DOUBLE` writes as shortest decimal text (`SQLT_CHR` via `duckdb_fmt::format`, rejecting `NaN`/`Infinity`) unless targeting `BINARY_FLOAT`/`BINARY_DOUBLE`; configure session `TIME_ZONE = '+00:00'` with `NLS_TIMESTAMP_TZ_FORMAT = 'YYYY-MM-DD HH24:MI:SS.FFTZH:TZM'` (no space before offset).
+- **C++17 Code Organization**: Include each `.cpp`'s own header first; order class declarations `public:` (types/aliases -> constructors/destructor/assignment -> public methods) -> `protected:` -> `private:` (private helper methods before data members, while strictly preserving RAII destruction-order invariants such as `env_owner` first and `conn_handle`/`connection` before `stmt`/`stmthp`); place file-private helpers in an anonymous `namespace { ... }` in `.cpp` (never leaking internal helpers into headers), merge single-class helpers onto their owning class as private methods, define class methods in `.cpp` matching header declaration order, avoid dead code/redundant wrappers, and pass `clang-format` + `clang-tidy`.
 - **Git & Release Hygiene**: Use signed Conventional Commits (`<type>(<scope>): <summary>`). Never create or mutate Git tags, never push without explicit user instruction, and never overwrite `variegata:` with `vcpkg_commit`.
 
 <!-- project-customization: start -->

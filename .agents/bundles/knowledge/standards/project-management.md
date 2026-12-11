@@ -1,60 +1,60 @@
 ---
 type: Standard
-title: Project Management & Flow OKF v0.2 Lifecycle
-description: Spec-first chaptered planning, OKF v0.2 bundle architecture, authoritative task worksheets, and direct Markdown + Git continuity.
-scope: standard
-domain: workflow
+title: Project Management & OKF v0.3 Lifecycle
+description: Spec-first chaptered planning, OKF v0.3 bundle architecture, authoritative task worksheets, and direct Markdown + Git continuity.
+x-scope: standard
+x-domain: workflow
 status: stable
-tags: [flow, okf, project-management, spec-first, chaptered-planning, continuity]
+tags: [okf, project-management, spec-first, chaptered-planning, continuity]
 generated:
-  by: flow/0.27.0
-  at: 2026-11-07T17:36:00Z
+  by: agent:bb-learn
+  at: 2026-12-11T00:36:00Z
 verified:
-  - by: agent:flow-setup
-    at: 2026-11-07T17:36:00Z
-    commit: 36539f3
+  - by: agent:bb-learn
+    at: 2026-12-11T00:36:00Z
+    commit: 91fca40
 sources:
   - id: setup-state
-    resource: .agents/setup-state.json
-    title: Active Flow bundle root, OKF version, and shared Git tracking policy
+    resource: repo:.agents/setup-state.json
+    title: Active bundle root, OKF v0.3 version, slow_check_targets, and shared Git tracking policy
   - id: bundle-index
-    resource: .agents/bundles/index.md
-    title: Root OKF v0.2 bundle manifest
+    resource: /index.md
+    title: Root OKF v0.3 bundle manifest
 ---
 
-# Project Management & Flow OKF v0.2 Lifecycle
+# Project Management & OKF v0.3 Lifecycle
 
 <!-- truth: start -->
-- `.agents/bundles/` is the OKF v0.2 bundle root (`okf_version: "0.2"` in `.agents/bundles/index.md`), tracked in Git under `shared` policy (`setup-state.json`)[^setup-state][^bundle-index].
-- Feature specifications use chaptered decomposition (`specs/<flow_id>/spec.md`, frontmatter-free `chapters/index.md`, and `chapters/ch01-<slug>/..chNN-<slug>/{spec.md,tasks/*.md}`) with `1–4` disjoint vertical-slice tasks per chapter (`read_set <= 6` files, `files <= 3`, `estimated_loc <= 250`, zero upper cap on chapter count).
+- `.agents/bundles/` is the OKF `v0.3` bundle root (`okf_version: "0.3"` in `.agents/bundles/index.md`), tracked in Git under `shared` policy (`setup-state.json`)[^setup-state][^bundle-index].
+- Feature specifications use chaptered decomposition (`specs/<flow_id>/spec.md`, frontmatter-free `chapters/index.md`, and `chapters/ch01-<slug>/..chNN-<slug>/{spec.md,tasks/*.md}`) sized around real deliverables with tasks small enough for one worker to finish in one run (`<= 300` LOC, explicit `files:` and `tests:`).
 - Task worksheets (`tasks/<id>-<slug>.md`), chapter specs (`chapters/<ch_id>/spec.md`), and root `spec.md` checklists (`[ ]`, `[~]`, `[x] [<sha>]`, `[!]`, `[-]`) plus Git commits are the sole state authority—no external databases or transaction journals.
-- `/flow:implement` executes strictly **1 chapter** per invocation, synchronizes living Markdown (`spec.md`, `chapters/index.md`, `knowledge/**`, `docs/**`) in present tense, passes zero-context chapter review (`/flow:review`), and stamps `last_reviewed_commit: <head_sha>`.
+- Code citations use `repo:` URIs (`repo:src/path.cpp::Symbol`), inline `[^id]` references cite `sources[].id` without trailing `[^id]:` body definitions, `verified[].at >= generated.at` uses UTC timestamps with `<scheme>:<id>` actors, and `log.md` uses newest-first `## YYYY-MM-DD` headings.
 <!-- truth: end -->
 
-Project execution is governed by **Flow (`v0.27.0`)**, backed by **Open Knowledge Format (OKF v0.2)** knowledge bundles stored under `.agents/bundles/`[^setup-state][^bundle-index].
+Project documentation and specifications use **Open Knowledge Format (OKF v0.3)** bundles stored under `.agents/bundles/`[^setup-state][^bundle-index].
 
-## 1. Consumer `.agents/` & OKF v0.2 Bundle Layout
+## 1. Repository `.agents/` & OKF v0.3 Bundle Layout
 
 ```text
 .agents/
-├── setup-state.json                              # Active bundle root, setup status & ignore_policy
+├── setup-state.json                              # Active bundle root, okf_version "0.3", slow_check_targets, ignore_policy
 ├── scratch/                                      # Untracked throwaway prototypes & spikes
 ├── skills/                                       # Project-local domain & review skills
 │   ├── index.md
 │   ├── <domain>/{SKILL.md,references/*.md}
 │   └── review-<domain>/{SKILL.md,references/{checklist,false-positive-suppressions}.md}
-├── agents/                                       # Paired project-local subagents
+├── agents/                                       # Paired project-local subagents (preloadSkills + tools)
 │   ├── <domain>-reviewer.md
 │   └── <domain>-specialist.md
-└── bundles/                                      # Version-controlled OKF v0.2 knowledge tree
-    ├── index.md                                  # Root manifest (okf_version: "0.2")
-    ├── log.md                                    # Frontmatter-free append-only ISO-dated changelog
+└── bundles/                                      # Version-controlled OKF v0.3 knowledge tree
+    ├── index.md                                  # Root manifest (okf_version: "0.3", title, description)
+    ├── log.md                                    # Frontmatter-free changelog with ## YYYY-MM-DD headings
     ├── product/                                  # Core product context chapters (<= 40-line truth blocks)
     │   ├── index.md
     │   ├── product.md
     │   ├── product-guidelines.md
     │   └── tech-stack.md
-    ├── knowledge/                                # Evidence-backed institutional knowledge
+    ├── knowledge/                                # Verified institutional knowledge (rank 1)
     │   ├── index.md
     │   ├── workflow.md
     │   ├── architecture/
@@ -64,32 +64,28 @@ Project execution is governed by **Flow (`v0.27.0`)**, backed by **Open Knowledg
     │   ├── testing/
     │   ├── gotchas/
     │   └── decisions/
-    ├── research/
+    ├── research/                                 # Point-in-time investigations (rank 2)
     │   └── index.md
-    └── specs/
+    └── specs/                                    # Prospective feature plans (rank 3)
         ├── index.md
         └── <flow_id>/
             ├── spec.md                           # Full-plan roadmap & chapter checklist
-            ├── learnings.md                      # Mid-flow discoveries
             └── chapters/
                 ├── index.md                      # Frontmatter-free chapter catalog
                 └── ch01-<slug>/
                     ├── spec.md                   # Chapter spec & last_reviewed_commit
-                    └── tasks/<id>-<slug>.md      # 8-section vertical-slice task blueprints
+                    └── tasks/<id>-<slug>.md      # Self-contained task worksheets
 ```
 
 ## 2. Spec-First Chaptered Planning
 
-1. **Discovery & PRD (`/flow:prd`)**: Explores scope, deep-module seams, and multi-flow decomposition when needed.
-2. **Chaptered Feature Planning (`/flow:plan`)**: Formulates `specs/<flow_id>/spec.md`, `chapters/index.md`, and `chapters/ch01-<slug>/..chNN-<slug>/{spec.md,tasks/*.md}` upfront in parallel Chapter Planner subagents without truncating engineering or documentation detail.
-3. **Zero-Decision Readiness Standard**: Every task worksheet contains 8 complete sections (`Objective & Scope`, `Target File & Symbol Map`, `Public Interface & Type Signatures`, `Behavioral Invariants & Edge Cases`, `Verification Strategy & Test Matrix`, `Implementation Steps`, `Acceptance Criteria`, `Notes & Discoveries`) so an isolated `@executor` subagent implements the slice with zero guesswork.
+1. **Research & Discovery**: Investigate live seams and primary sources before drafting plans; capture point-in-time notes under `research/` and promote verified truths into `knowledge/`.
+2. **Chaptered Feature Planning**: Author `specs/<flow_id>/spec.md`, `chapters/index.md`, and `chapters/ch01-<slug>/..chNN-<slug>/{spec.md,tasks/*.md}` with explicit `files:`, `tests:`, and acceptance criteria so each worker job finishes cleanly without guesswork.
+3. **Validation & Closeout**: Run `bb validate --okf --strict --workspace . --json` before closeout, promote durable behavior into `knowledge/**`, stamp `last_reviewed_commit`, and archive finished specs with `bb spec archive <flow_id>`.
 
 ## 3. Direct Markdown & Git State Contract
 
 - **Task States (`state:` in `tasks/<id>-<slug>.md`)**: `pending`, `in_progress`, `completed`, `blocked`, `deferred`.
 - **Spec & Chapter States (`state:` in `spec.md`)**: `draft`, `planned`, `active`, `completed`, `archived`.
-- **Document Maturity (`status:` in `knowledge/**` and `product/**`)**: `draft`, `stable`, `deprecated`.
+- **Document Maturity (`status:` in `knowledge/**` and `product/**`)**: `draft`, `stable`, `deprecated` (with optional `superseded_by:` on `deprecated` docs).
 - **Checklists**: Projected directly in chapter and root `spec.md` (`[ ]` pending, `[~]` in_progress, `[x] [<sha>]` completed, `[!]` blocked, `[-]` deferred).
-
-[^setup-state]: `.agents/setup-state.json` — Active Flow bundle root, OKF version, and shared Git tracking policy.
-[^bundle-index]: `.agents/bundles/index.md` — Root OKF v0.2 bundle manifest.

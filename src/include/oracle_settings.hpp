@@ -49,6 +49,22 @@ struct OracleSettings {
 	LogicalType number_as = LogicalType::DOUBLE;
 
 	unordered_set<string> attach_overridden_keys;
+
+	bool operator==(const OracleSettings &other) const {
+		return enable_pushdown == other.enable_pushdown && prefetch_rows == other.prefetch_rows &&
+		       prefetch_memory == other.prefetch_memory && array_size == other.array_size &&
+		       connection_cache == other.connection_cache && connection_limit == other.connection_limit &&
+		       debug_show_queries == other.debug_show_queries && call_timeout_ms == other.call_timeout_ms &&
+		       stmt_cache_size == other.stmt_cache_size && lazy_schema_loading == other.lazy_schema_loading &&
+		       metadata_object_types == other.metadata_object_types &&
+		       metadata_result_limit == other.metadata_result_limit && use_current_schema == other.use_current_schema &&
+		       enable_spatial_types == other.enable_spatial_types && number_as == other.number_as &&
+		       attach_overridden_keys == other.attach_overridden_keys;
+	}
+
+	bool operator!=(const OracleSettings &other) const {
+		return !(*this == other);
+	}
 };
 
 //! Return the effective OCI array size, capped to one DuckDB output chunk.

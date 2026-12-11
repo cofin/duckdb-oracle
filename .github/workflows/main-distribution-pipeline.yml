@@ -23,7 +23,7 @@ jobs:
       ci_tools_version: v2.0-cyanoptera
       vcpkg_commit: cd61e1e26a038e82d6550a3ebbe0fbbfe7da78e3
       extension_name: oracle
-      exclude_archs: 'wasm_mvp;wasm_eh;wasm_threads;osx_amd64;linux_amd64_musl;linux_arm64_musl'
+      exclude_archs: 'wasm_mvp;wasm_eh;wasm_threads;windows_amd64_mingw;windows_arm64;linux_amd64_musl;linux_arm64_musl;osx_amd64'
 
   code-quality-check:
     name: Code Quality Check

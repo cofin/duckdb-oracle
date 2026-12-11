@@ -28,6 +28,7 @@ struct OCISession;
 struct OCIDefine;
 struct OCIBind;
 struct OCIParam;
+struct OCIDateTime;
 
 struct OCITime {
 	ub1 OCITimeHH;
@@ -69,10 +70,17 @@ constexpr ub4 OCI_NTV_SYNTAX = 1;
 constexpr ub2 OCI_FETCH_NEXT = 0x02;
 constexpr ub4 OCI_DESCRIBE_ONLY = 0x00000010;
 constexpr ub4 OCI_COMMIT_ON_SUCCESS = 0x00000020;
+constexpr ub4 OCI_STMT_CACHE = 0x00000040;
+constexpr ub4 OCI_STRLS_CACHE_DELETE = 0x0010;
 constexpr ub4 OCI_CRED_RDBMS = 1;
 constexpr ub4 OCI_CRED_EXT = 2;
 constexpr ub4 OCI_SERVER_NOT_CONNECTED = 0;
 constexpr ub4 OCI_SERVER_NORMAL = 1;
+
+// OCI Character Set IDs and Forms
+constexpr ub2 OCI_CHARSET_AL32UTF8 = 873;
+constexpr ub1 SQLCS_IMPLICIT = 1;
+constexpr ub1 SQLCS_NCHAR = 2;
 
 // OCI Statement Types
 constexpr ub2 OCI_STMT_SELECT = 1;
@@ -95,6 +103,9 @@ constexpr ub4 OCI_HTYPE_DESCRIBE = 7;
 constexpr ub4 OCI_HTYPE_SERVER = 8;
 constexpr ub4 OCI_HTYPE_SESSION = 9;
 constexpr ub4 OCI_DTYPE_PARAM = 53;
+constexpr ub4 OCI_DTYPE_TIMESTAMP = 68;
+constexpr ub4 OCI_DTYPE_TIMESTAMP_TZ = 69;
+constexpr ub4 OCI_DTYPE_TIMESTAMP_LTZ = 70;
 
 // OCI Attribute Constants
 constexpr ub4 OCI_ATTR_DATA_SIZE = 1;
@@ -112,24 +123,22 @@ constexpr ub4 OCI_ATTR_PARAM_COUNT = 18;
 constexpr ub4 OCI_ATTR_USERNAME = 22;
 constexpr ub4 OCI_ATTR_PASSWORD = 23;
 constexpr ub4 OCI_ATTR_STMT_TYPE = 24;
+constexpr ub4 OCI_ATTR_CHARSET_ID = 31;
+constexpr ub4 OCI_ATTR_CHARSET_FORM = 32;
 constexpr ub4 OCI_ATTR_SERVER_STATUS = 143;
 constexpr ub4 OCI_ATTR_STMTCACHESIZE = 176;
-constexpr ub4 OCI_ATTR_CONN_TIMEOUT = 177;
 constexpr ub4 OCI_ATTR_ROWS_FETCHED = 197;
 constexpr ub4 OCI_ATTR_CHAR_SIZE = 286;
 constexpr ub4 OCI_ATTR_UB8_ROW_COUNT = 457;
+constexpr ub4 OCI_ATTR_TRANSACTION_IN_PROGRESS = 484;
 constexpr ub4 OCI_ATTR_CALL_TIMEOUT = 531;
 constexpr ub4 OCI_ATTR_VECTOR_DATA_FORMAT = 696;
-#ifndef OCI_ATTR_VECTOR_DATA_FORMAT
-#define OCI_ATTR_VECTOR_DATA_FORMAT 696
-#endif
 
 // OCI SQLT Data Type Codes
 constexpr ub2 SQLT_CHR = 1;
 constexpr ub2 SQLT_NUM = 2;
 constexpr ub2 SQLT_INT = 3;
 constexpr ub2 SQLT_FLT = 4;
-constexpr ub2 SQLT_STR = 5;
 constexpr ub2 SQLT_VNU = 6;
 constexpr ub2 SQLT_LNG = 8;
 constexpr ub2 SQLT_VCS = 9;
@@ -169,12 +178,16 @@ void EnsureOCILoaded();
 bool IsOCILoaded() noexcept;
 
 // Dynamically dispatched OCI C API entrypoints
-sword OCIEnvCreate(OCIEnv **envp, ub4 mode, dvoid *ctxp, dvoid *(*malocfp)(dvoid *ctxp, size_t size),
-                   dvoid *(*ralocfp)(dvoid *ctxp, dvoid *memptr, size_t newsize),
-                   void (*mfreefp)(dvoid *ctxp, dvoid *memptr), size_t xtramem_sz, dvoid **usrmempp);
+sword OCIEnvNlsCreate(OCIEnv **envhpp, ub4 mode, dvoid *ctxp, dvoid *(*malocfp)(dvoid *ctxp, size_t size),
+                      dvoid *(*ralocfp)(dvoid *ctxp, dvoid *memptr, size_t newsize),
+                      void (*mfreefp)(dvoid *ctxp, dvoid *memptr), size_t xtramemsz, dvoid **usrmempp, ub2 charset,
+                      ub2 ncharset);
 sword OCIHandleAlloc(const dvoid *parenth, dvoid **hndlpp, const ub4 type, const size_t xtramem_sz, dvoid **usrmempp);
 sword OCIHandleFree(dvoid *hndlp, const ub4 type);
 sword OCIDescriptorFree(dvoid *descp, const ub4 type);
+sword OCIArrayDescriptorAlloc(const dvoid *parenth, dvoid **descpp, const ub4 type, ub4 array_size,
+                              const size_t xtramem_sz, dvoid **usrmempp);
+sword OCIArrayDescriptorFree(dvoid **descp, const ub4 type);
 sword OCIAttrSet(dvoid *trgthndlp, ub4 trghndltyp, dvoid *attributep, ub4 size, ub4 attrtype, OCIError *errhp);
 sword OCIAttrGet(const dvoid *trgthndlp, ub4 trghndltyp, dvoid *attributep, ub4 *sizep, ub4 attrtype, OCIError *errhp);
 sword OCIServerAttach(OCIServer *srvhp, OCIError *errhp, const OraText *dblink, sb4 dblink_len, ub4 mode);
@@ -182,7 +195,9 @@ sword OCIServerDetach(OCIServer *srvhp, OCIError *errhp, ub4 mode);
 sword OCISessionBegin(OCISvcCtx *svchp, OCIError *errhp, OCISession *usrhp, ub4 credt, ub4 mode);
 sword OCISessionEnd(OCISvcCtx *svchp, OCIError *errhp, OCISession *usrhp, ub4 mode);
 sword OCIPing(OCISvcCtx *svchp, OCIError *errhp, ub4 mode);
-sword OCIStmtPrepare(OCIStmt *stmtp, OCIError *errhp, const OraText *stmt, ub4 stmt_len, ub4 language, ub4 mode);
+sword OCIStmtPrepare2(OCISvcCtx *svchp, OCIStmt **stmthp, OCIError *errhp, const OraText *stmttext, ub4 stmt_len,
+                      const OraText *key, ub4 keylen, ub4 language, ub4 mode);
+sword OCIStmtRelease(OCIStmt *stmthp, OCIError *errhp, const OraText *key, ub4 keylen, ub4 mode);
 sword OCIStmtExecute(OCISvcCtx *svchp, OCIStmt *stmtp, OCIError *errhp, ub4 iters, ub4 rowoff, const void *snap_in,
                      void *snap_out, ub4 mode);
 sword OCIStmtFetch2(OCIStmt *stmtp, OCIError *errhp, ub4 nrows, ub2 orientation, sb4 scrollOffset, ub4 mode);
@@ -196,5 +211,11 @@ sword OCIBindArrayOfStruct(OCIBind *bindp, OCIError *errhp, ub4 pvskip, ub4 inds
 sword OCITransCommit(OCISvcCtx *svchp, OCIError *errhp, ub4 flags);
 sword OCITransRollback(OCISvcCtx *svchp, OCIError *errhp, ub4 flags);
 sword OCIErrorGet(dvoid *hndlp, ub4 recordno, OraText *sqlstate, sb4 *errcodep, OraText *bufp, ub4 bufsiz, ub4 type);
+sword OCIDateTimeGetDate(dvoid *hndl, OCIError *err, const OCIDateTime *datetime, sb2 *year, ub1 *month, ub1 *day);
+sword OCIDateTimeGetTime(dvoid *hndl, OCIError *err, const OCIDateTime *datetime, ub1 *hour, ub1 *min, ub1 *sec,
+                         ub4 *fsec);
+sword OCIDateTimeGetTimeZoneOffset(dvoid *hndl, OCIError *err, const OCIDateTime *datetime, sb1 *hour, sb1 *min);
+sword OCIDateTimeConstruct(dvoid *hndl, OCIError *err, OCIDateTime *datetime, sb2 year, ub1 month, ub1 day, ub1 hour,
+                           ub1 min, ub1 sec, ub4 fsec, const OraText *timezone, size_t timezone_length);
 
 } // namespace duckdb

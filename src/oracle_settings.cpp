@@ -1,4 +1,5 @@
 #include "oracle_settings.hpp"
+#include "oracle_optimizer.hpp"
 #include "oracle_storage_extension.hpp"
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/limits.hpp"
@@ -178,8 +179,6 @@ void ApplyAttachOptions(const case_insensitive_map_t<Value> &options, OracleSett
 		} else if (key == "use_current_schema" || key == "oracle_use_current_schema") {
 			settings.use_current_schema = val.GetValue<bool>();
 			settings.attach_overridden_keys.insert("oracle_use_current_schema");
-		} else if (key == "current_schema" || key == "oracle_current_schema") {
-			settings.attach_overridden_keys.insert("oracle_current_schema");
 		} else if (key == "enable_spatial_types" || key == "oracle_enable_spatial_types" || key == "spatial_as_wkt" ||
 		           key == "oracle_spatial_as_wkt") {
 			if (key == "spatial_as_wkt" || key == "oracle_spatial_as_wkt") {
@@ -293,6 +292,7 @@ void RegisterOracleExtensionOptions(DBConfig &config) {
 	    LogicalType::VARCHAR, Value("DOUBLE"), ValidateNumberAsOption);
 
 	StorageExtension::Register(config, "oracle", CreateOracleStorageExtension());
+	RegisterOracleOptimizerExtension(config);
 }
 
 } // namespace duckdb

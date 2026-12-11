@@ -1,12 +1,18 @@
 ---
 name: review-oracle-oci
-description: "Use when reviewing changes to Oracle Call Interface (OCI) C ABI declarations, lazy runtime library loading, handle lifecycles, connection pooling, wallet/SEPS authentication, or OCI fetch/bind buffers in src/oracle_*.cpp, src/storage/oracle_write.cpp, or src/include/oracle_*.hpp."
+description: "Use when reviewing changes to Oracle Call Interface (OCI) C ABI declarations, lazy runtime library loading, handle lifecycles, connection pooling, wallet/SEPS authentication, character set/NLS handling, statement caching, or OCI fetch/bind buffers in src/oracle_*.cpp, src/storage/oracle_write.cpp, or src/include/oracle_*.hpp."
+paths:
+  - "src/include/oracle_*.hpp"
+  - "src/oracle_*.cpp"
+  - "src/storage/oracle_write.cpp"
+  - "CMakeLists.txt"
+  - "scripts/*oci*"
 ---
 
 # Oracle OCI Review Skill (`review-oracle-oci`)
 
 <!-- truth: start -->
-- Audit every OCI handle allocation, connection checkout, indicator check, and C ABI declaration against `references/checklist.md` (`OCI-01` through `OCI-08`).
+- Audit every OCI handle allocation, environment/NLS setup, statement cache lifecycle, connection checkout, indicator check, and C ABI declaration against `references/checklist.md` (`OCI-01` through `OCI-12`).
 - Consult `references/false-positive-suppressions.md` (`FP-OCI-01` through `FP-OCI-05`) before reporting findings so intentional architectural patterns are not flagged.
 - Require file and symbol citations (`path/to/file.cpp:line` or `path/to/file.cpp::Symbol`) for every reported finding.
 <!-- truth: end -->
