@@ -1,9 +1,11 @@
 #include "oracle_catalog_state.hpp"
+#include "oracle_type_conversion.hpp"
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/common/types/value.hpp"
 #include "duckdb/common/algorithm.hpp"
 #include "duckdb/common/limits.hpp"
 #include "duckdb/common/vector_size.hpp"
+#include <algorithm>
 #include <mutex>
 #include <memory>
 
@@ -88,8 +90,9 @@ void OracleCatalogState::ApplyOptions(const unordered_map<string, Value> &option
 			continue;
 		}
 		if (key == "current_schema" || key == "oracle_current_schema") {
-			current_schema = entry.second.ToString();
-			ci_options[entry.first] = entry.second;
+			lock_guard<std::mutex> guard(lock);
+			configured_current_schema = entry.second.ToString();
+			current_schema = configured_current_schema;
 		} else if (key == "enable_pushdown" || key == "oracle_enable_pushdown" || key == "prefetch_rows" ||
 		           key == "oracle_prefetch_rows" || key == "prefetch_memory" || key == "oracle_prefetch_memory" ||
 		           key == "array_size" || key == "oracle_array_size" || key == "connection_cache" ||
@@ -114,16 +117,29 @@ void OracleCatalogState::ClearCaches() {
 	lock_guard<std::mutex> guard(lock);
 	schema_cache.clear();
 	object_cache.clear();
-	current_schema.clear();
+	current_schema = configured_current_schema;
 	cache_generation.fetch_add(1, std::memory_order_acq_rel);
 }
 
 void OracleCatalogState::Register(const shared_ptr<OracleCatalogState> &state, const string &alias) {
 	lock_guard<std::mutex> guard(RegistryLock());
-	Registry().push_back(weak_ptr<OracleCatalogState>(state));
+	auto &registry = Registry();
+	registry.erase(std::remove_if(registry.begin(), registry.end(),
+	                              [](const weak_ptr<OracleCatalogState> &entry) { return entry.expired(); }),
+	               registry.end());
+	registry.push_back(weak_ptr<OracleCatalogState>(state));
+
+	auto &alias_registry = AliasRegistry();
+	for (auto it = alias_registry.begin(); it != alias_registry.end();) {
+		if (it->second.expired()) {
+			it = alias_registry.erase(it);
+		} else {
+			++it;
+		}
+	}
 	if (!alias.empty()) {
 		auto key = StringUtil::Lower(alias);
-		AliasRegistry()[key] = weak_ptr<OracleCatalogState>(state);
+		alias_registry[key] = weak_ptr<OracleCatalogState>(state);
 	}
 }
 
@@ -195,58 +211,66 @@ void OracleCatalogState::DetectOracleVersionInternal() {
 	if (version_detected) {
 		return;
 	}
+	string version_str;
+	bool any_query_succeeded = false;
+
 	try {
 		auto result = ExecuteMetadataQuery("SELECT VERSION_FULL FROM V$INSTANCE");
-		string version_str;
+		any_query_succeeded = true;
 		if (!result.rows.empty() && !result.rows[0].empty()) {
 			version_str = result.rows[0][0];
-		} else {
-			result = ExecuteMetadataQuery("SELECT VERSION FROM PRODUCT_COMPONENT_VERSION WHERE ROWNUM = 1");
-			if (!result.rows.empty() && !result.rows[0].empty()) {
-				version_str = result.rows[0][0];
-			}
-		}
-
-		if (!version_str.empty()) {
-			auto parts = StringUtil::Split(version_str, '.');
-			if (!parts.empty()) {
-				try {
-					version_info.major = std::stoi(parts[0]);
-				} catch (...) {
-				}
-			}
-			if (parts.size() >= 2) {
-				try {
-					version_info.minor = std::stoi(parts[1]);
-				} catch (...) {
-				}
-			}
-			if (parts.size() >= 3) {
-				try {
-					version_info.patch = std::stoi(parts[2]);
-				} catch (...) {
-				}
-			}
-
-			version_info.supports_json_type = (version_info.major >= 21);
-			version_info.supports_vector = (version_info.major >= 23);
-			version_info.supports_vector_serialize =
-			    (version_info.major > 23) || (version_info.major == 23 && version_info.minor >= 4);
-
-			if (settings.debug_show_queries) {
-				fprintf(stderr,
-				        "[oracle] Detected Oracle version: %d.%d.%d (JSON=%s, VECTOR=%s, VECTOR_SERIALIZE=%s)\n",
-				        version_info.major, version_info.minor, version_info.patch,
-				        version_info.supports_json_type ? "yes" : "no", version_info.supports_vector ? "yes" : "no",
-				        version_info.supports_vector_serialize ? "yes" : "no");
-			}
+			StringUtil::Trim(version_str);
 		}
 	} catch (const std::exception &e) {
 		if (settings.debug_show_queries) {
-			fprintf(stderr, "[oracle] Version detection failed: %s\n", e.what());
+			fprintf(stderr, "[oracle] V$INSTANCE version detection failed: %s\n", e.what());
 		}
 	}
-	version_detected = true;
+
+	if (version_str.empty()) {
+		try {
+			auto result = ExecuteMetadataQuery("SELECT VERSION FROM PRODUCT_COMPONENT_VERSION WHERE ROWNUM = 1");
+			any_query_succeeded = true;
+			if (!result.rows.empty() && !result.rows[0].empty()) {
+				version_str = result.rows[0][0];
+				StringUtil::Trim(version_str);
+			}
+		} catch (const std::exception &e) {
+			if (settings.debug_show_queries) {
+				fprintf(stderr, "[oracle] PRODUCT_COMPONENT_VERSION detection failed: %s\n", e.what());
+			}
+		}
+	}
+
+	if (!version_str.empty()) {
+		version_info = OracleVersionInfo {};
+		auto parts = StringUtil::Split(version_str, '.');
+		int32_t parsed = 0;
+		if (!parts.empty() && TryParseOracleMetadataInt(parts[0], parsed)) {
+			version_info.major = parsed;
+		}
+		if (parts.size() >= 2 && TryParseOracleMetadataInt(parts[1], parsed)) {
+			version_info.minor = parsed;
+		}
+		if (parts.size() >= 3 && TryParseOracleMetadataInt(parts[2], parsed)) {
+			version_info.patch = parsed;
+		}
+
+		version_info.supports_json_type = (version_info.major >= 21);
+		version_info.supports_vector = (version_info.major >= 23);
+		version_info.supports_vector_serialize =
+		    (version_info.major > 23) || (version_info.major == 23 && version_info.minor >= 4);
+
+		if (settings.debug_show_queries) {
+			fprintf(stderr, "[oracle] Detected Oracle version: %d.%d.%d (JSON=%s, VECTOR=%s, VECTOR_SERIALIZE=%s)\n",
+			        version_info.major, version_info.minor, version_info.patch,
+			        version_info.supports_json_type ? "yes" : "no", version_info.supports_vector ? "yes" : "no",
+			        version_info.supports_vector_serialize ? "yes" : "no");
+		}
+		version_detected = true;
+	} else if (any_query_succeeded) {
+		version_detected = true;
+	}
 }
 
 vector<string> OracleCatalogState::ListSchemas() {

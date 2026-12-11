@@ -10,7 +10,10 @@ namespace duckdb {
 
 namespace {
 
-static std::mutex &WalletEnvLock() {
+constexpr auto IDLE_PING_THRESHOLD = std::chrono::seconds(30);
+constexpr ub4 DEFAULT_CONNECT_TIMEOUT_MS = 10000;
+
+std::mutex &WalletEnvLock() {
 	static std::mutex lock;
 	return lock;
 }
@@ -57,7 +60,28 @@ struct ScopedTnsAdmin {
 	bool mutated = false;
 };
 
-static bool IsOracleContextHealthy(OracleContext &ctx, bool ping_server) {
+ub4 ToOciUb4(idx_t value) {
+	return static_cast<ub4>(MinValue<idx_t>(value, NumericLimits<ub4>::Maximum()));
+}
+
+void ApplyCallTimeout(OracleContext &ctx, ub4 timeout_ms) {
+	CheckOCIOptionalAttributeORA24315(
+	    OCIAttrSet(ctx.srvhp, OCI_HTYPE_SERVER, &timeout_ms, 0, OCI_ATTR_CALL_TIMEOUT, ctx.errhp), ctx.errhp,
+	    "Failed to set OCI call timeout on server handle");
+	CheckOCIOptionalAttributeORA24315(
+	    OCIAttrSet(ctx.svchp, OCI_HTYPE_SVCCTX, &timeout_ms, 0, OCI_ATTR_CALL_TIMEOUT, ctx.errhp), ctx.errhp,
+	    "Failed to set OCI call timeout on service context");
+	ctx.applied_call_timeout_ms = timeout_ms;
+}
+
+void ApplyStmtCacheSize(OracleContext &ctx, ub4 stmt_cache_size) {
+	CheckOCIOptionalAttributeORA24315(
+	    OCIAttrSet(ctx.svchp, OCI_HTYPE_SVCCTX, &stmt_cache_size, 0, OCI_ATTR_STMTCACHESIZE, ctx.errhp), ctx.errhp,
+	    "Failed to set OCI statement cache size");
+	ctx.applied_stmt_cache_size = stmt_cache_size;
+}
+
+bool IsOracleContextHealthy(OracleContext &ctx, bool ping_server) {
 	if (!ctx.srvhp || !ctx.svchp || !ctx.errhp) {
 		return false;
 	}
@@ -75,10 +99,8 @@ static bool IsOracleContextHealthy(OracleContext &ctx, bool ping_server) {
 	return true;
 }
 
-} // namespace
-
-static void ParseOracleConnectionString(const std::string &connection_string, std::string &user, std::string &password,
-                                        std::string &db) {
+void ParseOracleConnectionString(const std::string &connection_string, std::string &user, std::string &password,
+                                 std::string &db) {
 	auto slash_pos = connection_string.find('/');
 	auto at_pos = connection_string.rfind('@');
 	if (slash_pos == std::string::npos || at_pos == std::string::npos || slash_pos >= at_pos ||
@@ -104,6 +126,8 @@ static void ParseOracleConnectionString(const std::string &connection_string, st
 	password = connection_string.substr(slash_pos + 1, at_pos - slash_pos - 1);
 	db = connection_string.substr(at_pos + 1);
 }
+
+} // namespace
 
 OracleContext::~OracleContext() {
 	if (svchp && authp && errhp) {
@@ -139,7 +163,7 @@ OracleConnectionHandle::OracleConnectionHandle(std::shared_ptr<OracleConnectionP
 
 OracleConnectionHandle::~OracleConnectionHandle() {
 	if (pool && ctx) {
-		if (!unusable && !pool->stale && ctx->svchp && ctx->errhp) {
+		if (!unusable && !pool->stale.load(std::memory_order_acquire) && ctx->svchp && ctx->errhp) {
 			(void)OCITransRollback(ctx->svchp, ctx->errhp, OCI_DEFAULT);
 			if (!IsOracleContextHealthy(*ctx, false)) {
 				unusable = true;
@@ -147,12 +171,14 @@ OracleConnectionHandle::~OracleConnectionHandle() {
 		}
 		std::shared_ptr<OracleContext> ctx_to_close;
 		std::unique_lock<std::mutex> guard(pool->lock);
-		if (unusable || pool->stale || pool_generation != pool->generation || pool->total > pool->limit) {
+		if (unusable || pool->stale.load(std::memory_order_acquire) || pool_generation != pool->generation ||
+		    pool->total > pool->limit) {
 			if (pool->total > 0) {
 				pool->total--;
 			}
 			ctx_to_close = std::move(ctx);
 		} else {
+			ctx->last_used = std::chrono::steady_clock::now();
 			pool->idle.push_back(std::move(ctx));
 		}
 		guard.unlock();
@@ -165,7 +191,9 @@ OracleConnectionManager &OracleConnectionManager::Instance() {
 	return instance;
 }
 
-OracleConnectionManager::OracleConnectionManager() = default;
+OracleConnectionManager::OracleConnectionManager() {
+	(void)OracleDebugEnabled();
+}
 
 OracleConnectionManager::~OracleConnectionManager() {
 	Clear();
@@ -177,7 +205,8 @@ std::shared_ptr<OCIEnv> OracleConnectionManager::GetOrCreateEnv() {
 	if (!env) {
 		EnsureOCILoaded();
 		OCIEnv *raw_env = nullptr;
-		CheckOCIError(OCIEnvCreate(&raw_env, OCI_THREADED | OCI_OBJECT, nullptr, nullptr, nullptr, nullptr, 0, nullptr),
+		CheckOCIError(OCIEnvNlsCreate(&raw_env, OCI_THREADED | OCI_OBJECT, nullptr, nullptr, nullptr, nullptr, 0,
+		                              nullptr, OCI_CHARSET_AL32UTF8, OCI_CHARSET_AL32UTF8),
 		              nullptr, "Failed to create OCI environment");
 		env = std::shared_ptr<OCIEnv>(raw_env, [](OCIEnv *p) {
 			if (p) {
@@ -204,7 +233,7 @@ void OracleConnectionManager::Clear() {
 		std::vector<std::shared_ptr<OracleContext>> idle_to_close;
 		{
 			std::lock_guard<std::mutex> lock(pool->lock);
-			pool->stale = true;
+			pool->stale.store(true, std::memory_order_release);
 			pool->generation++;
 			idle_to_close.swap(pool->idle);
 			if (pool->total >= idle_to_close.size()) {
@@ -227,6 +256,8 @@ std::shared_ptr<OracleConnectionHandle> OracleConnectionManager::Acquire(const s
 		return std::make_shared<OracleConnectionHandle>(nullptr, std::move(ctx));
 	}
 
+	auto target_call_timeout_ms = ToOciUb4(OracleEffectiveCallTimeoutMs(settings));
+	auto target_stmt_cache_size = ToOciUb4(OracleEffectiveStmtCacheSize(settings));
 	auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(wait_timeout_ms);
 
 	while (true) {
@@ -246,7 +277,7 @@ std::shared_ptr<OracleConnectionHandle> OracleConnectionManager::Acquire(const s
 
 		// Lock the specific pool
 		std::unique_lock<std::mutex> lock(pool->lock);
-		if (pool->stale) {
+		if (pool->stale.load(std::memory_order_acquire)) {
 			lock.unlock();
 			if (std::chrono::steady_clock::now() >= deadline) {
 				throw IOException("Oracle connection pool timeout waiting for available session");
@@ -267,7 +298,7 @@ std::shared_ptr<OracleConnectionHandle> OracleConnectionManager::Acquire(const s
 			lock.unlock();
 			idle_to_close.clear();
 			lock.lock();
-			if (pool->stale) {
+			if (pool->stale.load(std::memory_order_acquire)) {
 				lock.unlock();
 				if (std::chrono::steady_clock::now() >= deadline) {
 					throw IOException("Oracle connection pool timeout waiting for available session");
@@ -277,7 +308,7 @@ std::shared_ptr<OracleConnectionHandle> OracleConnectionManager::Acquire(const s
 		}
 
 		while (true) {
-			if (pool->stale) {
+			if (pool->stale.load(std::memory_order_acquire)) {
 				if (std::chrono::steady_clock::now() >= deadline) {
 					throw IOException("Oracle connection pool timeout waiting for available session");
 				}
@@ -289,7 +320,23 @@ std::shared_ptr<OracleConnectionHandle> OracleConnectionManager::Acquire(const s
 				pool->idle.pop_back();
 				auto handle_generation = pool->generation;
 				lock.unlock();
-				bool healthy = ctx && IsOracleContextHealthy(*ctx, true);
+				bool healthy = ctx && IsOracleContextHealthy(*ctx, false);
+				if (healthy) {
+					bool should_ping = (std::chrono::steady_clock::now() - ctx->last_used) >= IDLE_PING_THRESHOLD;
+					try {
+						if (ctx->applied_call_timeout_ms != target_call_timeout_ms) {
+							ApplyCallTimeout(*ctx, target_call_timeout_ms);
+						}
+						if (ctx->applied_stmt_cache_size != target_stmt_cache_size) {
+							ApplyStmtCacheSize(*ctx, target_stmt_cache_size);
+						}
+						if (should_ping) {
+							healthy = IsOracleContextHealthy(*ctx, true);
+						}
+					} catch (const IOException &) {
+						healthy = false;
+					}
+				}
 				if (healthy) {
 					return std::make_shared<OracleConnectionHandle>(pool, std::move(ctx), handle_generation);
 				}
@@ -299,11 +346,11 @@ std::shared_ptr<OracleConnectionHandle> OracleConnectionManager::Acquire(const s
 					pool->total--;
 				}
 				pool->cv.notify_one();
-				if (pool->stale) {
+				if (pool->stale.load(std::memory_order_acquire)) {
 					break;
 				}
 			}
-			if (pool->stale) {
+			if (pool->stale.load(std::memory_order_acquire)) {
 				if (std::chrono::steady_clock::now() >= deadline) {
 					throw IOException("Oracle connection pool timeout waiting for available session");
 				}
@@ -327,7 +374,7 @@ std::shared_ptr<OracleConnectionHandle> OracleConnectionManager::Acquire(const s
 				}
 
 				lock.lock();
-				if (pool->stale) {
+				if (pool->stale.load(std::memory_order_acquire)) {
 					if (pool->total > 0) {
 						pool->total--;
 					}
@@ -369,18 +416,12 @@ std::shared_ptr<OracleContext> OracleConnectionManager::CreateConnection(const s
 	CheckOCIError(OCIHandleAlloc(ctx->envhp, reinterpret_cast<dvoid **>(&ctx->svchp), OCI_HTYPE_SVCCTX, 0, nullptr),
 	              ctx->errhp, "Failed to allocate OCI service context handle");
 
-	auto effective_call_timeout_ms = OracleEffectiveCallTimeoutMs(settings);
-	ub4 call_timeout_ms =
-	    effective_call_timeout_ms > 0
-	        ? static_cast<ub4>(MinValue<idx_t>(effective_call_timeout_ms, NumericLimits<ub4>::Maximum()))
-	        : 10000;
+	ub4 target_call_timeout_ms = ToOciUb4(OracleEffectiveCallTimeoutMs(settings));
+	ub4 target_stmt_cache_size = ToOciUb4(OracleEffectiveStmtCacheSize(settings));
+	ub4 pre_attach_timeout_ms = target_call_timeout_ms > 0 ? target_call_timeout_ms : DEFAULT_CONNECT_TIMEOUT_MS;
 	CheckOCIOptionalAttributeORA24315(
-	    OCIAttrSet(ctx->srvhp, OCI_HTYPE_SERVER, &call_timeout_ms, 0, OCI_ATTR_CALL_TIMEOUT, ctx->errhp), ctx->errhp,
-	    "Failed to set pre-attach OCI server call timeout");
-	ub4 conn_timeout_ms = 10000;
-	CheckOCIOptionalAttributeORA24315(
-	    OCIAttrSet(ctx->srvhp, OCI_HTYPE_SERVER, &conn_timeout_ms, 0, OCI_ATTR_CONN_TIMEOUT, ctx->errhp), ctx->errhp,
-	    "Failed to set pre-attach OCI server connection timeout");
+	    OCIAttrSet(ctx->srvhp, OCI_HTYPE_SERVER, &pre_attach_timeout_ms, 0, OCI_ATTR_CALL_TIMEOUT, ctx->errhp),
+	    ctx->errhp, "Failed to set pre-attach OCI server call timeout");
 
 	ScopedTnsAdmin tns_guard(wallet_path);
 
@@ -406,7 +447,7 @@ std::shared_ptr<OracleContext> OracleConnectionManager::CreateConnection(const s
 		              ctx->errhp, "Failed to set OCI password");
 	}
 
-	sword begin_rc = OCISessionBegin(ctx->svchp, ctx->errhp, ctx->authp, cred_type, OCI_DEFAULT);
+	sword begin_rc = OCISessionBegin(ctx->svchp, ctx->errhp, ctx->authp, cred_type, OCI_STMT_CACHE);
 	std::fill(password.begin(), password.end(), '\0');
 	password.clear();
 	tns_guard.Release();
@@ -415,34 +456,24 @@ std::shared_ptr<OracleContext> OracleConnectionManager::CreateConnection(const s
 	CheckOCIError(OCIAttrSet(ctx->svchp, OCI_HTYPE_SVCCTX, ctx->authp, 0, OCI_ATTR_SESSION, ctx->errhp), ctx->errhp,
 	              "Failed to set OCI session on service context");
 
+	ApplyStmtCacheSize(*ctx, target_stmt_cache_size);
+	ApplyCallTimeout(*ctx, target_call_timeout_ms);
+
 	{
-		auto stmt = AllocateOCIStatement(ctx->envhp, ctx->errhp, "Failed to allocate statement handle for NLS setup");
-		std::string sql = "ALTER SESSION SET TIME_ZONE = '+00:00' "
-		                  "NLS_DATE_FORMAT = 'YYYY-MM-DD HH24:MI:SS' "
-		                  "NLS_TIMESTAMP_FORMAT = 'YYYY-MM-DD HH24:MI:SS.FF' "
-		                  "NLS_TIMESTAMP_TZ_FORMAT = 'YYYY-MM-DD HH24:MI:SS.FFTZH:TZM' "
-		                  "NLS_NUMERIC_CHARACTERS = '.,'";
-		CheckOCIError(OCIStmtPrepare(stmt.get(), ctx->errhp, reinterpret_cast<const OraText *>(sql.c_str()), sql.size(),
-		                             OCI_NTV_SYNTAX, OCI_DEFAULT),
-		              ctx->errhp, "Failed to prepare NLS setup statement");
+		const std::string sql = "ALTER SESSION SET TIME_ZONE = '+00:00' "
+		                        "NLS_DATE_FORMAT = 'YYYY-MM-DD HH24:MI:SS' "
+		                        "NLS_TIMESTAMP_FORMAT = 'YYYY-MM-DD HH24:MI:SS.FF' "
+		                        "NLS_TIMESTAMP_TZ_FORMAT = 'YYYY-MM-DD HH24:MI:SS.FFTZH:TZM' "
+		                        "NLS_NUMERIC_CHARACTERS = '.,' "
+		                        "NLS_SORT = 'BINARY' "
+		                        "NLS_COMP = 'BINARY'";
+		auto stmt = PrepareOCIStatement(ctx->svchp, ctx->errhp, sql, "Failed to prepare NLS setup statement",
+		                                OCI_STRLS_CACHE_DELETE);
 		CheckOCIError(OCIStmtExecute(ctx->svchp, stmt.get(), ctx->errhp, 1, 0, nullptr, nullptr, OCI_DEFAULT),
 		              ctx->errhp, "Failed to execute NLS setup statement");
 	}
 
-	ub4 stmt_cache_size =
-	    static_cast<ub4>(MinValue<idx_t>(OracleEffectiveStmtCacheSize(settings), NumericLimits<ub4>::Maximum()));
-	CheckOCIOptionalAttributeORA24315(
-	    OCIAttrSet(ctx->svchp, OCI_HTYPE_SVCCTX, &stmt_cache_size, 0, OCI_ATTR_STMTCACHESIZE, ctx->errhp), ctx->errhp,
-	    "Failed to set OCI statement cache size");
-
-	if (effective_call_timeout_ms > 0) {
-		ub4 svc_call_timeout_ms =
-		    static_cast<ub4>(MinValue<idx_t>(effective_call_timeout_ms, NumericLimits<ub4>::Maximum()));
-		CheckOCIOptionalAttributeORA24315(
-		    OCIAttrSet(ctx->svchp, OCI_HTYPE_SVCCTX, &svc_call_timeout_ms, 0, OCI_ATTR_CALL_TIMEOUT, ctx->errhp),
-		    ctx->errhp, "Failed to set OCI call timeout on service context");
-	}
-
+	ctx->last_used = std::chrono::steady_clock::now();
 	return ctx;
 }
 

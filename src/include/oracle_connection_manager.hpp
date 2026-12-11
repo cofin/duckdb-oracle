@@ -5,13 +5,15 @@
 #include "duckdb/common/exception.hpp"
 #include "oracle_oci_api.hpp"
 #include "oracle_settings.hpp"
-#include <memory>
-#include <string>
-#include <vector>
-#include <mutex>
-#include <unordered_map>
+#include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <functional>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <unordered_map>
+#include <vector>
 
 namespace duckdb {
 
@@ -22,6 +24,9 @@ struct OracleContext {
 	OCISvcCtx *svchp = nullptr;
 	OCIServer *srvhp = nullptr;
 	OCISession *authp = nullptr;
+	std::chrono::steady_clock::time_point last_used = std::chrono::steady_clock::now();
+	ub4 applied_call_timeout_ms = 0;
+	ub4 applied_stmt_cache_size = 0;
 
 	~OracleContext();
 };
@@ -32,7 +37,7 @@ struct OracleConnectionPool {
 	idx_t total = 0;
 	idx_t limit = DEFAULT_ORACLE_CONNECTION_LIMIT;
 	idx_t generation = 0;
-	bool stale = false;
+	std::atomic<bool> stale {false};
 	std::condition_variable cv;
 };
 
@@ -85,17 +90,17 @@ public:
 	void Clear();
 
 private:
-	std::mutex manager_mutex;
-	std::unordered_map<OraclePoolKey, std::shared_ptr<OracleConnectionPool>, OraclePoolKeyHash> pools;
-	std::shared_ptr<OCIEnv> env;
-	idx_t generation = 0;
-
 	OracleConnectionManager();
 	~OracleConnectionManager();
 
 	std::shared_ptr<OCIEnv> GetOrCreateEnv();
 	std::shared_ptr<OracleContext> CreateConnection(const std::string &connection_string,
 	                                                const std::string &wallet_path, const OracleSettings &settings);
+
+	std::mutex manager_mutex;
+	std::shared_ptr<OCIEnv> env;
+	std::unordered_map<OraclePoolKey, std::shared_ptr<OracleConnectionPool>, OraclePoolKeyHash> pools;
+	idx_t generation = 0;
 };
 
 } // namespace duckdb

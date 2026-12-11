@@ -1,24 +1,25 @@
 #include "oracle_table_entry.hpp"
+#include "oracle_connection_resolver.hpp"
 #include "oracle_pushdown.hpp"
 #include "oracle_table_function.hpp"
-#include "oracle_transaction.hpp"
 #include "oracle_type_conversion.hpp"
+#include "oracle_utils.hpp"
 #include "duckdb/catalog/catalog.hpp"
 #include "duckdb/common/string_util.hpp"
-#include "duckdb/common/types/value.hpp"
-#include "duckdb/common/types/geometry_crs.hpp"
+#include "duckdb/parser/column_definition.hpp"
+#include "duckdb/parser/constraints/list.hpp"
 #include "duckdb/parser/keyword_helper.hpp"
 #include "duckdb/parser/parsed_data/create_table_info.hpp"
-#include "duckdb/parser/constraints/list.hpp"
-#include "duckdb/parser/column_definition.hpp"
 #include "duckdb/storage/table_storage_info.hpp"
+#include <cstdio>
 
 namespace duckdb {
 
+namespace {
+
 //! Query ALL_SDO_GEOM_METADATA for SRID values of spatial columns in a table
 //! Returns a map of uppercase column_name -> SRID (0 if not found or query fails)
-static unordered_map<string, idx_t> LoadSpatialSRIDs(OracleCatalogState &state, const string &schema,
-                                                     const string &table) {
+unordered_map<string, idx_t> LoadSpatialSRIDs(OracleCatalogState &state, const string &schema, const string &table) {
 	unordered_map<string, idx_t> srid_map;
 	try {
 		auto query = "SELECT COLUMN_NAME, SRID FROM ALL_SDO_GEOM_METADATA "
@@ -41,8 +42,8 @@ static unordered_map<string, idx_t> LoadSpatialSRIDs(OracleCatalogState &state, 
 	return srid_map;
 }
 
-static unordered_map<string, string> LoadVectorColumnTypes(OracleCatalogState &state, const string &schema,
-                                                           const string &table) {
+unordered_map<string, string> LoadVectorColumnTypes(OracleCatalogState &state, const string &schema,
+                                                    const string &table) {
 	unordered_map<string, string> vec_map;
 	try {
 		auto query = "SELECT column_name, vector_dimension_count, vector_data_format "
@@ -69,9 +70,9 @@ static unordered_map<string, string> LoadVectorColumnTypes(OracleCatalogState &s
 	return vec_map;
 }
 
-static void LoadColumns(OracleCatalogState &state, string &schema, string &table, vector<ColumnDefinition> &columns,
-                        vector<OracleColumnMetadata> &metadata, vector<idx_t> &not_null_columns,
-                        optional_idx &out_estimated_rows) {
+void LoadColumns(OracleCatalogState &state, string &schema, string &table, vector<ColumnDefinition> &columns,
+                 vector<OracleColumnMetadata> &metadata, vector<idx_t> &not_null_columns,
+                 optional_idx &out_estimated_rows) {
 	auto query = "SELECT c.owner, c.table_name, c.column_name, c.data_type, c.data_length, c.data_precision, "
 	             "c.data_scale, c.nullable, c.data_type_owner, c.char_used, c.char_length, t.num_rows "
 	             "FROM all_tab_columns c "
@@ -178,6 +179,9 @@ static void LoadColumns(OracleCatalogState &state, string &schema, string &table
 		meta.schema_name = best_owner;
 		meta.table_name = best_table;
 		meta.srid = type_metadata.srid;
+		meta.data_length = data_len;
+		meta.char_length = char_len;
+		meta.charset_form = decision.charset_form;
 		meta.decision = decision;
 
 		if (row[7] == "N") {
@@ -191,6 +195,8 @@ static void LoadColumns(OracleCatalogState &state, string &schema, string &table
 	}
 }
 
+} // namespace
+
 OracleTableEntry::OracleTableEntry(Catalog &catalog, SchemaCatalogEntry &schema, unique_ptr<CreateTableInfo> info,
                                    shared_ptr<OracleCatalogState> state, const string &schema_name,
                                    const string &table_name, vector<OracleColumnMetadata> metadata,
@@ -198,6 +204,117 @@ OracleTableEntry::OracleTableEntry(Catalog &catalog, SchemaCatalogEntry &schema,
     : TableCatalogEntry(catalog, schema, *info), columns(std::move(info->columns)), state(std::move(state)),
       schema_name(schema_name), table_name(table_name), column_metadata(std::move(metadata)),
       estimated_rows(estimated_rows_p) {
+}
+
+TableFunction OracleTableEntry::GetScanFunction(ClientContext &context, unique_ptr<FunctionData> &bind_data) {
+	vector<LogicalType> return_types;
+	vector<string> names;
+	for (auto &col : columns.Physical()) {
+		return_types.push_back(col.Type());
+		names.push_back(col.Name().GetIdentifierName());
+	}
+
+	auto quoted_schema = KeywordHelper::WriteQuotedAndEscaped(schema_name, '"');
+	auto quoted_table = KeywordHelper::WriteQuotedAndEscaped(table_name, '"');
+
+	auto resolved = ResolveOracleConnection(context, state->connection_string, state.get(), false, "oracle_scan");
+	const auto version_info = state->GetVersionInfo();
+
+	string column_list;
+	vector<string> select_exprs;
+	select_exprs.reserve(names.size());
+	idx_t col_idx = 0;
+	for (auto &col : columns.Physical()) {
+		if (col_idx > 0) {
+			column_list += ", ";
+		}
+
+		auto quoted_col = KeywordHelper::WriteQuotedAndEscaped(col.Name().GetIdentifierName(), '"');
+		string expr = quoted_col;
+
+		if (col_idx < column_metadata.size()) {
+			const auto &meta = column_metadata[col_idx];
+			if (meta.RequiresQueryRewrite(version_info)) {
+				auto converted = meta.ConversionExpression(quoted_col, version_info);
+				expr = StringUtil::Format("%s AS %s", converted.c_str(), quoted_col.c_str());
+			}
+		}
+		column_list += expr;
+		select_exprs.push_back(std::move(expr));
+		col_idx++;
+	}
+
+	auto direct_from_sql = StringUtil::Format("%s.%s", quoted_schema.c_str(), quoted_table.c_str());
+	auto query = StringUtil::Format("SELECT %s FROM %s", column_list.c_str(), direct_from_sql.c_str());
+
+	auto oracle_bind = make_uniq<OracleBindData>();
+	oracle_bind->connection_string = std::move(resolved.connection_string);
+	oracle_bind->wallet_path = std::move(resolved.wallet_path);
+	oracle_bind->settings = std::move(resolved.settings);
+	oracle_bind->direct_from_sql = std::move(direct_from_sql);
+	oracle_bind->direct_select_list_sql = std::move(column_list);
+	oracle_bind->base_query = query;
+	oracle_bind->query = std::move(query);
+	oracle_bind->column_names = names;
+	oracle_bind->original_names = std::move(names);
+	oracle_bind->original_types = std::move(return_types);
+	oracle_bind->converted_select_exprs = std::move(select_exprs);
+	oracle_bind->table_entry = *this;
+	oracle_bind->estimated_rows = estimated_rows;
+
+	const idx_t col_count = oracle_bind->column_names.size();
+	oracle_bind->oracle_type_names.reserve(col_count);
+	oracle_bind->pushdown_eligible.reserve(col_count);
+	oracle_bind->oci_sizes.reserve(col_count);
+	oracle_bind->charset_forms.reserve(col_count);
+
+	for (idx_t i = 0; i < col_count; i++) {
+		if (i < column_metadata.size()) {
+			const auto &meta = column_metadata[i];
+			const bool rewrites = meta.RequiresQueryRewrite(version_info);
+			oracle_bind->original_types[i] = meta.decision.duckdb_type;
+			oracle_bind->oracle_type_names.push_back(
+			    meta.decision.normalized_type.empty() ? meta.oracle_data_type : meta.decision.normalized_type);
+			oracle_bind->pushdown_eligible.push_back(meta.decision.pushdown_eligible && !rewrites);
+			oracle_bind->oci_sizes.push_back(
+			    ComputeOracleFetchBufferSize(meta.Category(), rewrites, meta.data_length, meta.char_length));
+			oracle_bind->charset_forms.push_back(rewrites ? SQLCS_IMPLICIT : meta.charset_form);
+		} else {
+			oracle_bind->oracle_type_names.emplace_back();
+			oracle_bind->pushdown_eligible.push_back(false);
+			oracle_bind->oci_sizes.push_back(4000);
+			oracle_bind->charset_forms.push_back(SQLCS_IMPLICIT);
+		}
+	}
+
+	if (OracleDebugEnabled() || oracle_bind->settings.debug_show_queries) {
+		std::fprintf(stderr, "[oracle] bind (cached metadata): %s\n", oracle_bind->query.c_str());
+	}
+
+	bind_data = std::move(oracle_bind);
+
+	TableFunction tf({}, OracleQueryFunction, nullptr, OracleInitGlobal, nullptr);
+	tf.filter_pushdown = false;
+	tf.pushdown_complex_filter = OraclePushdownComplexFilter;
+	tf.projection_pushdown = true;
+	tf.get_bind_info = OracleGetBindInfo;
+	tf.get_table_entry = OracleGetTableEntry;
+	tf.cardinality = OracleCardinality;
+	tf.to_string = OracleToString;
+	tf.name = Identifier(table_name);
+	return tf;
+}
+
+TableStorageInfo OracleTableEntry::GetStorageInfo(ClientContext &) {
+	TableStorageInfo info;
+	if (estimated_rows.IsValid()) {
+		info.cardinality = estimated_rows.GetIndex();
+	}
+	return info;
+}
+
+unique_ptr<BaseStatistics> OracleTableEntry::GetStatistics(ClientContext &, column_t) {
+	return nullptr;
 }
 
 unique_ptr<OracleTableEntry> OracleTableEntry::Create(Catalog &catalog, SchemaCatalogEntry &schema,
@@ -236,96 +353,6 @@ unique_ptr<OracleTableEntry> OracleTableEntry::Create(Catalog &catalog, SchemaCa
 	info->on_conflict = OnCreateConflict::IGNORE_ON_CONFLICT;
 	return make_uniq<OracleTableEntry>(catalog, schema, std::move(info), std::move(state), resolved_schema,
 	                                   resolved_table, std::move(metadata), estimated_rows);
-}
-
-TableFunction OracleTableEntry::GetScanFunction(ClientContext &context, unique_ptr<FunctionData> &bind_data) {
-	vector<LogicalType> return_types;
-	vector<string> names;
-	for (auto &col : columns.Physical()) {
-		return_types.push_back(col.Type());
-		names.push_back(col.Name().GetIdentifierName());
-	}
-
-	auto quoted_schema = KeywordHelper::WriteQuotedAndEscaped(schema_name, '"');
-	auto quoted_table = KeywordHelper::WriteQuotedAndEscaped(table_name, '"');
-
-	const auto version_info = state->GetVersionInfo();
-
-	string column_list;
-	vector<string> select_exprs;
-	idx_t col_idx = 0;
-	for (auto &col : columns.Physical()) {
-		if (col_idx > 0) {
-			column_list += ", ";
-		}
-
-		auto quoted_col = KeywordHelper::WriteQuotedAndEscaped(col.Name().GetIdentifierName(), '"');
-		string expr = quoted_col;
-
-		if (col_idx < column_metadata.size()) {
-			const auto &meta = column_metadata[col_idx];
-			if (meta.RequiresQueryRewrite(version_info)) {
-				auto converted = meta.ConversionExpression(quoted_col, version_info);
-				expr = StringUtil::Format("%s AS %s", converted.c_str(), quoted_col.c_str());
-			}
-		}
-		column_list += expr;
-		select_exprs.push_back(std::move(expr));
-		col_idx++;
-	}
-
-	auto query =
-	    StringUtil::Format("SELECT %s FROM %s.%s", column_list.c_str(), quoted_schema.c_str(), quoted_table.c_str());
-
-	auto bind = make_uniq<OracleBindData>();
-	bind->direct_from_sql = StringUtil::Format("%s.%s", quoted_schema.c_str(), quoted_table.c_str());
-	bind->direct_select_list_sql = column_list;
-	bind_data =
-	    OracleBindInternal(context, state->connection_string, query, return_types, names, bind.release(), state.get());
-	auto &oracle_bind = bind_data->Cast<OracleBindData>();
-	oracle_bind.converted_select_exprs = std::move(select_exprs);
-	oracle_bind.table_entry = *this;
-	oracle_bind.estimated_rows = estimated_rows;
-
-	for (idx_t i = 0; i < column_metadata.size() && i < return_types.size(); i++) {
-		return_types[i] = column_metadata[i].decision.duckdb_type;
-		if (i < oracle_bind.original_types.size()) {
-			oracle_bind.original_types[i] = column_metadata[i].decision.duckdb_type;
-		}
-		if (i < oracle_bind.oracle_type_names.size() && !column_metadata[i].decision.normalized_type.empty()) {
-			oracle_bind.oracle_type_names[i] = column_metadata[i].decision.normalized_type;
-		}
-		if (i < oracle_bind.pushdown_eligible.size()) {
-			oracle_bind.pushdown_eligible[i] = column_metadata[i].decision.pushdown_eligible;
-		}
-		if (i < oracle_bind.oci_sizes.size() && (IsLargeOracleCategory(column_metadata[i].Category()) ||
-		                                         column_metadata[i].RequiresQueryRewrite(version_info))) {
-			oracle_bind.oci_sizes[i] = 65535;
-		}
-	}
-
-	TableFunction tf({}, OracleQueryFunction, nullptr, OracleInitGlobal, nullptr);
-	tf.filter_pushdown = false;
-	tf.pushdown_complex_filter = OraclePushdownComplexFilter;
-	tf.projection_pushdown = true;
-	tf.get_bind_info = OracleGetBindInfo;
-	tf.get_table_entry = OracleGetTableEntry;
-	tf.cardinality = OracleCardinality;
-	tf.to_string = OracleToString;
-	tf.name = Identifier(table_name);
-	return tf;
-}
-
-TableStorageInfo OracleTableEntry::GetStorageInfo(ClientContext &) {
-	TableStorageInfo info;
-	if (estimated_rows.IsValid()) {
-		info.cardinality = estimated_rows.GetIndex();
-	}
-	return info;
-}
-
-unique_ptr<BaseStatistics> OracleTableEntry::GetStatistics(ClientContext &, column_t) {
-	return nullptr;
 }
 
 } // namespace duckdb

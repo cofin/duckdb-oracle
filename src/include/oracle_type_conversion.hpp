@@ -6,17 +6,10 @@
 
 namespace duckdb {
 
-//! Context included in read conversion errors so malformed Oracle values are actionable.
-struct OracleConversionContext {
-	const string &column_name;
-	const string &oracle_type;
-	const LogicalType &duckdb_type;
-	idx_t row_index;
-};
-
-//! Convert one non-NULL OCI fetch value into the target DuckDB output vector.
-void SetOracleOutputValue(ClientContext &context, Vector &output_vector, idx_t row_index, const char *data, ub2 length,
-                          const LogicalType &target_type, const OracleConversionContext &conversion_context);
+//! Populate a DuckDB output vector column from an OCI array-fetch buffer.
+void PopulateOracleOutputColumn(ClientContext &context, Vector &output_vector, idx_t row_count, const char *col_buf,
+                                ub4 element_size, const vector<sb2> &indicators, const vector<ub2> &return_lens,
+                                const LogicalType &target_type, const string &column_name, const string &oracle_type);
 
 //! Locale-independent integer parser for Oracle catalog metadata columns.
 bool TryParseOracleMetadataInt(const string &raw, int32_t &out);

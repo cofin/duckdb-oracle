@@ -187,12 +187,32 @@ WHERE id = 1;
 ----
 4096
 
-statement error
+query I
 SELECT LENGTH(payload->>'payload')
 FROM ora_streaming.duckdb_test.streaming_json_docs
 WHERE id = 2;
 ----
-ORA-40478
+64000
+
+statement ok
+SELECT oracle_execute(oracle_streaming_conn(), '
+    DECLARE
+        v_payload CLOB := TO_CLOB(''{"payload":"'');
+    BEGIN
+        FOR i IN 1..17 LOOP
+            v_payload := v_payload || TO_CLOB(RPAD(''x'', 4000, ''x''));
+        END LOOP;
+        v_payload := v_payload || TO_CLOB(''"}'');
+        INSERT INTO streaming_json_docs (id, payload) VALUES (3, JSON(v_payload));
+    END;
+')
+
+statement error
+SELECT LENGTH(payload->>'payload')
+FROM ora_streaming.duckdb_test.streaming_json_docs
+WHERE id = 3;
+----
+bounded fetch buffer
 
 statement ok
 SELECT oracle_execute(oracle_streaming_conn(), 'DROP TABLE streaming_json_docs')

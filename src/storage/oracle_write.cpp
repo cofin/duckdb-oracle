@@ -1,36 +1,29 @@
-#include "duckdb/common/types/timestamp.hpp"
-#include "duckdb/common/types/time.hpp"
-#include "duckdb/common/types/date.hpp"
-#include "duckdb/common/limits.hpp"
 #include "oracle_write.hpp"
 #include "oracle_connection.hpp"
-#include "oracle_debug_stats.hpp"
-#include "oracle_utils.hpp"
 #include "oracle_connection_manager.hpp"
+#include "oracle_debug_stats.hpp"
 #include "oracle_type_conversion.hpp"
 #include "oracle_type_registry.hpp"
+#include "oracle_utils.hpp"
 #include "duckdb/common/exception.hpp"
+#include "duckdb/common/limits.hpp"
 #include "duckdb/common/string_util.hpp"
+#include "duckdb/common/types/date.hpp"
+#include "duckdb/common/types/time.hpp"
+#include "duckdb/common/types/timestamp.hpp"
 #include "duckdb/parser/keyword_helper.hpp"
 #include "fmt/format.h"
 #include <cmath>
 #include <cstdio>
 #include <cstring>
-#include <iomanip>
-#include <sstream>
+#include <iterator>
 #include <unordered_map>
 
 namespace duckdb {
 
-void RejectOracleWriteInExplicitTransaction(ClientContext &context) {
-	if (!context.transaction.IsAutoCommit()) {
-		throw InvalidInputException("Oracle writes are statement-atomic and cannot run inside an explicit DuckDB "
-		                            "transaction block; commit or rollback the DuckDB transaction before writing to "
-		                            "Oracle");
-	}
-}
+namespace {
 
-static void ResolveOracleWriteTargetMetadata(OracleWriteBindData &data) {
+void ResolveOracleWriteTargetMetadata(OracleWriteBindData &data) {
 	if (data.connection_string.empty()) {
 		return;
 	}
@@ -192,12 +185,13 @@ static void ResolveOracleWriteTargetMetadata(OracleWriteBindData &data) {
 				OracleTypeRegistry::ValidateSupported(decision, type_metadata);
 				data.oracle_types[i] = decision.normalized_type;
 				data.bind_types[i] = decision.write_bind_type;
+				data.charset_forms[i] = decision.charset_form;
 			}
 		}
 	}
 }
 
-static string OracleWritePlaceholderSQL(const string &oracle_type, ub2 bind_type, idx_t param_index) {
+string OracleWritePlaceholderSQL(const string &oracle_type, ub2 bind_type, idx_t param_index) {
 	string placeholder = ":" + std::to_string(param_index);
 	if (bind_type == SQLT_ODT) {
 		return placeholder;
@@ -216,23 +210,23 @@ static string OracleWritePlaceholderSQL(const string &oracle_type, ub2 bind_type
 	return placeholder;
 }
 
-static size_t OracleWriteInitialBufferSize(ub2 bind_type) {
+size_t OracleWriteInitialBufferSize(ub2 bind_type) {
 	if (bind_type == SQLT_INT || bind_type == SQLT_BDOUBLE) {
 		return 8;
 	}
 	if (bind_type == SQLT_ODT) {
 		return sizeof(OCIDate);
 	}
-	return 4096;
+	return 64;
 }
 
-static bool IsOracleVectorType(const string &oracle_type) {
+bool IsOracleVectorType(const string &oracle_type) {
 	auto type = StringUtil::Upper(oracle_type);
 	StringUtil::Trim(type);
 	return type == "VECTOR" || StringUtil::StartsWith(type, "VECTOR(");
 }
 
-static idx_t ParseOracleVectorDimension(const string &oracle_type) {
+idx_t ParseOracleVectorDimension(const string &oracle_type) {
 	auto type = StringUtil::Upper(oracle_type);
 	auto open = type.find('(');
 	auto close = type.find(')', open == string::npos ? 0 : open);
@@ -255,14 +249,14 @@ static idx_t ParseOracleVectorDimension(const string &oracle_type) {
 	return parsed_dim;
 }
 
-static string OracleVectorErrorPrefix(const string &column_name, const string &oracle_type) {
+string OracleVectorErrorPrefix(const string &column_name, const string &oracle_type) {
 	auto column = column_name.empty() ? "<unknown>" : column_name;
 	auto type = oracle_type.empty() ? "VECTOR" : oracle_type;
 	return StringUtil::Format("Invalid Oracle VECTOR value for column \"%s\" (target %s)", column.c_str(),
 	                          type.c_str());
 }
 
-static void ValidateOracleVectorTargetFormat(const string &column_name, const string &oracle_type) {
+void ValidateOracleVectorTargetFormat(const string &column_name, const string &oracle_type) {
 	auto type = StringUtil::Upper(oracle_type);
 	if (StringUtil::Contains(type, "INT8") || StringUtil::Contains(type, "BINARY")) {
 		throw InvalidInputException("%s: VECTOR INT8 and BINARY target formats are not supported yet",
@@ -270,21 +264,21 @@ static void ValidateOracleVectorTargetFormat(const string &column_name, const st
 	}
 }
 
-static string FormatOracleVector(const vector<double> &values) {
-	std::ostringstream result;
-	result << "[";
+string FormatOracleVector(const vector<double> &values) {
+	duckdb_fmt::memory_buffer buf;
+	buf.push_back('[');
 	for (idx_t i = 0; i < values.size(); i++) {
 		if (i > 0) {
-			result << ", ";
+			buf.push_back(',');
+			buf.push_back(' ');
 		}
-		result << std::setprecision(17) << values[i];
+		duckdb_fmt::format_to(std::back_inserter(buf), "{}", values[i]);
 	}
-	result << "]";
-	return result.str();
+	buf.push_back(']');
+	return duckdb_fmt::to_string(buf);
 }
 
-static void ValidateOracleVectorDimension(const vector<double> &values, const string &column_name,
-                                          const string &oracle_type) {
+void ValidateOracleVectorDimension(const vector<double> &values, const string &column_name, const string &oracle_type) {
 	auto expected_dimension = ParseOracleVectorDimension(oracle_type);
 	if (expected_dimension > 0 && values.size() != expected_dimension) {
 		auto expected = std::to_string(expected_dimension);
@@ -295,7 +289,7 @@ static void ValidateOracleVectorDimension(const vector<double> &values, const st
 	}
 }
 
-static string NormalizeOracleVectorString(const string &input, const string &column_name, const string &oracle_type) {
+string NormalizeOracleVectorString(const string &input, const string &column_name, const string &oracle_type) {
 	ValidateOracleVectorTargetFormat(column_name, oracle_type);
 	auto expected_dimension = ParseOracleVectorDimension(oracle_type);
 	auto element_type =
@@ -315,7 +309,7 @@ static string NormalizeOracleVectorString(const string &input, const string &col
 	return FormatOracleVector(values);
 }
 
-static string NormalizeOracleVectorValue(const Value &val, const string &column_name, const string &oracle_type) {
+string NormalizeOracleVectorValue(const Value &val, const string &column_name, const string &oracle_type) {
 	ValidateOracleVectorTargetFormat(column_name, oracle_type);
 	vector<double> values;
 	if (val.type().id() == LogicalTypeId::LIST || val.type().id() == LogicalTypeId::ARRAY) {
@@ -348,7 +342,7 @@ static string NormalizeOracleVectorValue(const Value &val, const string &column_
 	return NormalizeOracleVectorString(val.ToString(), column_name, oracle_type);
 }
 
-static string OracleWriteValueToString(const Value &val, const string &column_name, const string &oracle_type) {
+string OracleWriteValueToString(const Value &val, const string &column_name, const string &oracle_type) {
 	if (IsOracleVectorType(oracle_type)) {
 		return NormalizeOracleVectorValue(val, column_name, oracle_type);
 	}
@@ -358,22 +352,7 @@ static string OracleWriteValueToString(const Value &val, const string &column_na
 	return val.ToString();
 }
 
-void PrepareOracleWriteBindData(OracleWriteBindData &data) {
-	data.oracle_types.resize(data.column_types.size(), "VARCHAR2");
-	data.bind_types.resize(data.column_types.size(), SQLT_CHR);
-
-	for (idx_t i = 0; i < data.column_types.size(); i++) {
-		OracleTypeMetadata type_metadata;
-		type_metadata.column_name = i < data.column_names.size() ? data.column_names[i] : "";
-		type_metadata.oracle_data_type = data.oracle_types[i];
-		auto decision = OracleTypeRegistry::ResolveWrite(type_metadata, data.column_types[i], data.settings);
-		data.bind_types[i] = decision.write_bind_type;
-	}
-
-	ResolveOracleWriteTargetMetadata(data);
-}
-
-static string BuildOracleWriteInsertSQL(const OracleWriteBindData &data) {
+string BuildOracleWriteInsertSQL(const OracleWriteBindData &data) {
 	string sql = "INSERT INTO ";
 	if (!data.schema_name.empty()) {
 		sql += KeywordHelper::WriteQuotedAndEscaped(data.schema_name, '"') + ".";
@@ -398,18 +377,50 @@ static string BuildOracleWriteInsertSQL(const OracleWriteBindData &data) {
 	return sql;
 }
 
+int64_t ReadUnifiedInt64(Vector &col, const UnifiedVectorFormat &format, idx_t sel_idx, idx_t row_idx) {
+	switch (col.GetType().id()) {
+	case LogicalTypeId::TINYINT:
+		return static_cast<int64_t>(UnifiedVectorFormat::GetData<int8_t>(format)[sel_idx]);
+	case LogicalTypeId::SMALLINT:
+		return static_cast<int64_t>(UnifiedVectorFormat::GetData<int16_t>(format)[sel_idx]);
+	case LogicalTypeId::INTEGER:
+		return static_cast<int64_t>(UnifiedVectorFormat::GetData<int32_t>(format)[sel_idx]);
+	case LogicalTypeId::BIGINT:
+		return UnifiedVectorFormat::GetData<int64_t>(format)[sel_idx];
+	case LogicalTypeId::UTINYINT:
+		return static_cast<int64_t>(UnifiedVectorFormat::GetData<uint8_t>(format)[sel_idx]);
+	case LogicalTypeId::USMALLINT:
+		return static_cast<int64_t>(UnifiedVectorFormat::GetData<uint16_t>(format)[sel_idx]);
+	case LogicalTypeId::UINTEGER:
+		return static_cast<int64_t>(UnifiedVectorFormat::GetData<uint32_t>(format)[sel_idx]);
+	default:
+		return col.GetValue(row_idx).GetValue<int64_t>();
+	}
+}
+
+double ReadUnifiedDouble(Vector &col, const UnifiedVectorFormat &format, idx_t sel_idx, idx_t row_idx) {
+	switch (col.GetType().id()) {
+	case LogicalTypeId::FLOAT:
+		return static_cast<double>(UnifiedVectorFormat::GetData<float>(format)[sel_idx]);
+	case LogicalTypeId::DOUBLE:
+		return UnifiedVectorFormat::GetData<double>(format)[sel_idx];
+	default:
+		return col.GetValue(row_idx).GetValue<double>();
+	}
+}
+
+} // namespace
+
 OracleWriteGlobalState::OracleWriteGlobalState(std::shared_ptr<OracleConnectionHandle> conn, const string &query,
-                                               idx_t max_batch_size_p)
+                                               idx_t max_batch_size_p, idx_t call_timeout_ms)
     : connection(std::move(conn)), max_batch_size(max_batch_size_p) {
 	auto ctx = connection->Get();
-	stmthp = AllocateOCIStatement(ctx->envhp, ctx->errhp, "OCIHandleAlloc stmthp");
+	stmthp = PrepareOCIStatement(ctx->svchp, ctx->errhp, query, "OCIStmtPrepare2");
 
-	std::vector<char> query_buffer(query.begin(), query.end());
-	query_buffer.push_back(0);
-
-	CheckOCIError(OCIStmtPrepare(stmthp.get(), ctx->errhp, reinterpret_cast<OraText *>(query_buffer.data()),
-	                             static_cast<ub4>(query.size()), OCI_NTV_SYNTAX, OCI_DEFAULT),
-	              ctx->errhp, "OCIStmtPrepare");
+	ub4 timeout_ms = static_cast<ub4>(call_timeout_ms);
+	CheckOCIOptionalAttributeORA24315(
+	    OCIAttrSet(stmthp.get(), OCI_HTYPE_STMT, &timeout_ms, 0, OCI_ATTR_CALL_TIMEOUT, ctx->errhp), ctx->errhp,
+	    "Failed to set OCI statement call timeout");
 }
 
 OracleWriteGlobalState::~OracleWriteGlobalState() {
@@ -430,34 +441,9 @@ void OracleWriteGlobalState::RollbackUncommitted() noexcept {
 	}
 }
 
-unique_ptr<OracleWriteGlobalState> OracleWriteInitGlobal(ClientContext &context, OracleWriteBindData &data) {
-	RejectOracleWriteInExplicitTransaction(context);
-
-	auto conn = OracleConnectionManager::Instance().Acquire(data.connection_string, data.wallet_path, data.settings);
-
-	auto sql = BuildOracleWriteInsertSQL(data);
-
-	if (getenv("ORACLE_DEBUG")) {
-		fprintf(stderr, "[oracle] Insert SQL: %s\n", sql.c_str());
-	}
-
-	OracleDebugRecordSettings(data.settings);
-	return make_uniq<OracleWriteGlobalState>(conn, sql, OracleEffectiveArraySize(data.settings));
-}
-
-void OracleWriteSink(ExecutionContext &context, OracleWriteBindData &data, OracleWriteGlobalState &gstate,
-                     DataChunk &input) {
-	RejectOracleWriteInExplicitTransaction(context.client);
-	try {
-		gstate.Sink(input, data.column_names, data.oracle_types, data.bind_types);
-	} catch (...) {
-		gstate.RollbackUncommitted();
-		throw;
-	}
-}
-
 void OracleWriteGlobalState::Sink(DataChunk &chunk, const vector<string> &column_names,
-                                  const vector<string> &oracle_types, const vector<ub2> &bind_types) {
+                                  const vector<string> &oracle_types, const vector<ub2> &bind_types,
+                                  const vector<ub1> &charset_forms) {
 	std::lock_guard<std::mutex> guard(sink_lock);
 	idx_t count = chunk.size();
 	if (count == 0) {
@@ -465,7 +451,7 @@ void OracleWriteGlobalState::Sink(DataChunk &chunk, const vector<string> &column
 	}
 
 	idx_t col_count = chunk.ColumnCount();
-	vector<size_t> required_sizes(col_count, 4096);
+	vector<size_t> required_sizes(col_count, 64);
 	vector<bool> use_direct_string_slice(col_count, false);
 	unified_formats.resize(col_count);
 	converted_strings.resize(col_count);
@@ -596,6 +582,17 @@ void OracleWriteGlobalState::Sink(DataChunk &chunk, const vector<string> &column
 			                           col_buf.lengths.data(), nullptr, 0, nullptr, OCI_DEFAULT),
 			              ctx->errhp, "OCIBindByPos");
 
+			if (bind_type == SQLT_CHR && col_idx < charset_forms.size() && charset_forms[col_idx] == SQLCS_NCHAR) {
+				ub1 csform = SQLCS_NCHAR;
+				CheckOCIError(
+				    OCIAttrSet(col_buf.bind_handle, OCI_HTYPE_BIND, &csform, 0, OCI_ATTR_CHARSET_FORM, ctx->errhp),
+				    ctx->errhp, "OCIAttrSet OCI_ATTR_CHARSET_FORM");
+				ub2 csid = OCI_CHARSET_AL32UTF8;
+				CheckOCIError(
+				    OCIAttrSet(col_buf.bind_handle, OCI_HTYPE_BIND, &csid, 0, OCI_ATTR_CHARSET_ID, ctx->errhp),
+				    ctx->errhp, "OCIAttrSet OCI_ATTR_CHARSET_ID");
+			}
+
 			CheckOCIError(OCIBindArrayOfStruct(col_buf.bind_handle, ctx->errhp, static_cast<ub4>(col_buf.element_size),
 			                                   static_cast<ub4>(sizeof(sb2)), static_cast<ub4>(sizeof(ub2)), 0),
 			              ctx->errhp, "OCIBindArrayOfStruct");
@@ -612,51 +609,16 @@ void OracleWriteGlobalState::Sink(DataChunk &chunk, const vector<string> &column
 		auto iter_count = MinValue<idx_t>(max_batch_size, count - offset);
 		for (idx_t col_idx = 0; col_idx < col_count; col_idx++) {
 			auto column_name = col_idx < column_names.size() ? column_names[col_idx] : "";
-			auto oracle_type = col_idx < oracle_types.size() ? oracle_types[col_idx] : "";
 			BindColumn(chunk.data[col_idx], unified_formats[col_idx], col_idx, offset, iter_count, column_name,
-			           oracle_type, bind_types[col_idx], converted_strings[col_idx], use_direct_string_slice[col_idx]);
+			           bind_types[col_idx], converted_strings[col_idx], use_direct_string_slice[col_idx]);
 		}
 		ExecuteBatch(iter_count);
 	}
 }
 
-static int64_t ReadUnifiedInt64(Vector &col, const UnifiedVectorFormat &format, idx_t sel_idx, idx_t row_idx) {
-	switch (col.GetType().id()) {
-	case LogicalTypeId::TINYINT:
-		return static_cast<int64_t>(UnifiedVectorFormat::GetData<int8_t>(format)[sel_idx]);
-	case LogicalTypeId::SMALLINT:
-		return static_cast<int64_t>(UnifiedVectorFormat::GetData<int16_t>(format)[sel_idx]);
-	case LogicalTypeId::INTEGER:
-		return static_cast<int64_t>(UnifiedVectorFormat::GetData<int32_t>(format)[sel_idx]);
-	case LogicalTypeId::BIGINT:
-		return UnifiedVectorFormat::GetData<int64_t>(format)[sel_idx];
-	case LogicalTypeId::UTINYINT:
-		return static_cast<int64_t>(UnifiedVectorFormat::GetData<uint8_t>(format)[sel_idx]);
-	case LogicalTypeId::USMALLINT:
-		return static_cast<int64_t>(UnifiedVectorFormat::GetData<uint16_t>(format)[sel_idx]);
-	case LogicalTypeId::UINTEGER:
-		return static_cast<int64_t>(UnifiedVectorFormat::GetData<uint32_t>(format)[sel_idx]);
-	default:
-		return col.GetValue(row_idx).GetValue<int64_t>();
-	}
-}
-
-static double ReadUnifiedDouble(Vector &col, const UnifiedVectorFormat &format, idx_t sel_idx, idx_t row_idx) {
-	switch (col.GetType().id()) {
-	case LogicalTypeId::FLOAT:
-		return static_cast<double>(UnifiedVectorFormat::GetData<float>(format)[sel_idx]);
-	case LogicalTypeId::DOUBLE:
-		return UnifiedVectorFormat::GetData<double>(format)[sel_idx];
-	default:
-		return col.GetValue(row_idx).GetValue<double>();
-	}
-}
-
 void OracleWriteGlobalState::BindColumn(Vector &col, const UnifiedVectorFormat &format, idx_t col_idx, idx_t offset,
-                                        idx_t count, const string &column_name, const string &oracle_type,
-                                        ub2 bind_type, const vector<string> &col_strings,
-                                        bool use_direct_string_slice) {
-	(void)oracle_type;
+                                        idx_t count, const string &column_name, ub2 bind_type,
+                                        const vector<string> &col_strings, bool use_direct_string_slice) {
 	auto &col_buf = column_buffers[col_idx];
 	auto &bind_buffer = col_buf.char_buffer;
 	auto &indicators = col_buf.indicators;
@@ -715,6 +677,10 @@ void OracleWriteGlobalState::BindColumn(Vector &col, const UnifiedVectorFormat &
 				} else {
 					Value val = col.GetValue(source_idx).DefaultCastAs(LogicalType::TIMESTAMP);
 					timestamp_t duck_ts = val.GetValueUnsafe<timestamp_t>();
+					if (!duck_ts.IsFinite()) {
+						throw InvalidInputException(
+						    "Oracle write value for column '%s' cannot bind non-finite TIMESTAMP", column_name.c_str());
+					}
 					date_t duck_date;
 					dtime_t duck_time;
 					Timestamp::Convert(duck_ts, duck_date, duck_time);
@@ -738,12 +704,6 @@ void OracleWriteGlobalState::BindColumn(Vector &col, const UnifiedVectorFormat &
 				lengths[i] = static_cast<ub2>(len);
 			} else {
 				const string &str_val = col_strings[source_idx];
-				if (str_val.size() > NumericLimits<ub2>::Maximum()) {
-					auto len_str = std::to_string(str_val.size());
-					throw InvalidInputException("Oracle write value for column '%s' exceeds maximum OCI bind length of "
-					                            "65535 bytes (%s bytes)",
-					                            column_name.c_str(), len_str.c_str());
-				}
 				if (str_val.size() > element_size) {
 					throw IOException("Value too large for buffer");
 				}
@@ -768,6 +728,58 @@ void OracleWriteGlobalState::ExecuteBatch(idx_t count) {
 	}
 	CheckOCIError(status, ctx->errhp, "OCIStmtExecute Insert");
 	MarkUncommittedWork();
+}
+
+void RejectOracleWriteInExplicitTransaction(ClientContext &context) {
+	if (!context.transaction.IsAutoCommit()) {
+		throw InvalidInputException("Oracle writes are statement-atomic and cannot run inside an explicit DuckDB "
+		                            "transaction block; commit or rollback the DuckDB transaction before writing to "
+		                            "Oracle");
+	}
+}
+
+void PrepareOracleWriteBindData(OracleWriteBindData &data) {
+	data.oracle_types.resize(data.column_types.size(), "VARCHAR2");
+	data.bind_types.resize(data.column_types.size(), SQLT_CHR);
+	data.charset_forms.resize(data.column_types.size(), SQLCS_IMPLICIT);
+
+	for (idx_t i = 0; i < data.column_types.size(); i++) {
+		OracleTypeMetadata type_metadata;
+		type_metadata.column_name = i < data.column_names.size() ? data.column_names[i] : "";
+		type_metadata.oracle_data_type = data.oracle_types[i];
+		auto decision = OracleTypeRegistry::ResolveWrite(type_metadata, data.column_types[i], data.settings);
+		data.bind_types[i] = decision.write_bind_type;
+		data.charset_forms[i] = decision.charset_form;
+	}
+
+	ResolveOracleWriteTargetMetadata(data);
+}
+
+unique_ptr<OracleWriteGlobalState> OracleWriteInitGlobal(ClientContext &context, OracleWriteBindData &data) {
+	RejectOracleWriteInExplicitTransaction(context);
+
+	auto conn = OracleConnectionManager::Instance().Acquire(data.connection_string, data.wallet_path, data.settings);
+
+	auto sql = BuildOracleWriteInsertSQL(data);
+
+	if (OracleDebugEnabled()) {
+		fprintf(stderr, "[oracle] Insert SQL: %s\n", sql.c_str());
+	}
+
+	OracleDebugRecordSettings(data.settings);
+	return make_uniq<OracleWriteGlobalState>(conn, sql, OracleEffectiveArraySize(data.settings),
+	                                         OracleEffectiveCallTimeoutMs(data.settings));
+}
+
+void OracleWriteSink(ExecutionContext &context, OracleWriteBindData &data, OracleWriteGlobalState &gstate,
+                     DataChunk &input) {
+	RejectOracleWriteInExplicitTransaction(context.client);
+	try {
+		gstate.Sink(input, data.column_names, data.oracle_types, data.bind_types, data.charset_forms);
+	} catch (...) {
+		gstate.RollbackUncommitted();
+		throw;
+	}
 }
 
 void OracleWriteFinalize(OracleWriteGlobalState &gstate) {

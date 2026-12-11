@@ -50,6 +50,7 @@ struct OracleTypeMetadata {
 	idx_t srid = 0;
 	ub2 oci_type = 0;
 	bool has_oci_type = false;
+	ub1 charset_form = SQLCS_IMPLICIT;
 };
 
 //! One authoritative decision for an Oracle datatype across scan, conversion, write, and pushdown code.
@@ -62,6 +63,7 @@ struct OracleTypeDecision {
 	bool needs_server_conversion = false;
 	bool pushdown_eligible = false;
 	ub2 write_bind_type = SQLT_CHR;
+	ub1 charset_form = SQLCS_IMPLICIT;
 
 	bool RequiresQueryRewrite(const OracleVersionInfo &version) const;
 	string ConversionExpression(const string &quoted_col, const OracleVersionInfo &version) const;
@@ -75,6 +77,9 @@ struct OracleColumnMetadata {
 	string schema_name;
 	string table_name;
 	idx_t srid = 0;
+	idx_t data_length = 0;
+	idx_t char_length = 0;
+	ub1 charset_form = SQLCS_IMPLICIT;
 	OracleTypeDecision decision;
 
 	OracleColumnMetadata() = default;
@@ -115,5 +120,9 @@ inline bool IsLargeOracleCategory(OracleTypeCategory category) {
 		return false;
 	}
 }
+
+//! Compute the OCI define/fetch buffer size in bytes for a column category and declared lengths.
+ub4 ComputeOracleFetchBufferSize(OracleTypeCategory category, bool requires_query_rewrite, idx_t data_length,
+                                 idx_t char_length);
 
 } // namespace duckdb

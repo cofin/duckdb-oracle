@@ -97,6 +97,18 @@ SELECT oracle_execute(oracle_type_conn(), '
 statement ok
 SELECT oracle_execute(oracle_type_conn(), '
     BEGIN
+        EXECUTE IMMEDIATE ''DROP TABLE long_raw_test'';
+    EXCEPTION
+        WHEN OTHERS THEN
+            IF SQLCODE <> -942 THEN
+                RAISE;
+            END IF;
+    END;
+')
+
+statement ok
+SELECT oracle_execute(oracle_type_conn(), '
+    BEGIN
         EXECUTE IMMEDIATE ''DROP TABLE embeddings'';
     EXCEPTION
         WHEN OTHERS THEN
@@ -216,6 +228,26 @@ statement ok
 SELECT oracle_execute(oracle_type_conn(), 'INSERT INTO binary_test VALUES (1, ''DEADBEEF'', HEXTORAW(''CAFEBABE''))')
 
 statement ok
+SELECT oracle_execute(oracle_type_conn(), 'INSERT INTO binary_test VALUES (2, HEXTORAW(''010200''), HEXTORAW(''DEADBEEF00''))')
+
+statement ok
+SELECT oracle_execute(oracle_type_conn(), 'INSERT INTO binary_test VALUES (3, HEXTORAW(''00''), HEXTORAW(''00''))')
+
+statement ok
+SELECT oracle_execute(oracle_type_conn(), '
+    CREATE TABLE long_raw_test (
+        id NUMBER,
+        lr_col LONG RAW
+    )
+')
+
+statement ok
+SELECT oracle_execute(oracle_type_conn(), 'INSERT INTO long_raw_test VALUES (1, HEXTORAW(''CAFE00''))')
+
+statement ok
+SELECT oracle_execute(oracle_type_conn(), 'INSERT INTO long_raw_test VALUES (2, HEXTORAW(''00''))')
+
+statement ok
 SELECT oracle_execute(oracle_type_conn(), '
     CREATE TABLE embeddings (
         id NUMBER,
@@ -325,6 +357,23 @@ SELECT blob_col FROM ora_types.duckdb_test.binary_test WHERE id = 1
 ----
 \xCA\xFE\xBA\xBE
 
+query ITTII
+SELECT id::INTEGER, raw_col, blob_col, octet_length(raw_col), octet_length(blob_col)
+FROM ora_types.duckdb_test.binary_test
+WHERE id IN (2, 3)
+ORDER BY id
+----
+2	\x01\x02\x00	\xDE\xAD\xBE\xEF\x00	3	5
+3	\x00	\x00	1	1
+
+query ITI
+SELECT id::INTEGER, lr_col, octet_length(lr_col)
+FROM ora_types.duckdb_test.long_raw_test
+ORDER BY id
+----
+1	\xCA\xFE\x00	3
+2	\x00	1
+
 query I
 SELECT embedding FROM ora_types.duckdb_test.embeddings ORDER BY id
 ----
@@ -338,6 +387,9 @@ SELECT embedding[1] FROM ora_types.duckdb_test.embeddings WHERE id = 1
 
 statement ok
 SELECT oracle_execute(oracle_type_conn(), 'DROP TABLE embeddings')
+
+statement ok
+SELECT oracle_execute(oracle_type_conn(), 'DROP TABLE long_raw_test')
 
 statement ok
 SELECT oracle_execute(oracle_type_conn(), 'DROP TABLE binary_test')
@@ -528,6 +580,142 @@ SELECT oracle_execute(oracle_type_conn(), 'DROP TABLE tz_roundtrip_dst')
 
 statement ok
 SELECT oracle_execute(oracle_type_conn(), 'DROP TABLE tz_roundtrip_src')
+
+# UTF-8 Polish diacritics, 4-byte emoji, VARCHAR2(N CHAR) boundary, and NCHAR/NVARCHAR2/NCLOB reads
+statement ok
+SELECT oracle_execute(oracle_type_conn(), '
+    BEGIN
+        EXECUTE IMMEDIATE ''DROP TABLE utf8_encoding_test'';
+    EXCEPTION
+        WHEN OTHERS THEN
+            IF SQLCODE <> -942 THEN
+                RAISE;
+            END IF;
+    END;
+')
+
+statement ok
+SELECT oracle_execute(oracle_type_conn(), '
+    CREATE TABLE utf8_encoding_test (
+        id NUMBER,
+        vc_byte VARCHAR2(100 BYTE),
+        vc_char_10 VARCHAR2(10 CHAR),
+        vc_char_1000 VARCHAR2(1000 CHAR),
+        nc_col NCHAR(10),
+        nvc_col NVARCHAR2(50),
+        clob_col CLOB,
+        nclob_col NCLOB
+    )
+')
+
+statement ok
+SELECT oracle_execute(oracle_type_conn(), '
+    INSERT INTO utf8_encoding_test VALUES (
+        1,
+        ''ąśćżźęółć'',
+        ''ĄŚĆŻŹĘÓŁĆ'',
+        ''ąśćżźęółć ĄŚĆŻŹĘÓŁĆ'',
+        N''ąśćżźęółć'',
+        N''ąśćżźęółć'',
+        TO_CLOB(''ąśćżźęółć''),
+        TO_NCLOB(N''ĄŚĆŻŹĘÓŁĆ'')
+    )
+')
+
+statement ok
+SELECT oracle_execute(oracle_type_conn(), '
+    DECLARE
+        v_1000 VARCHAR2(1000 CHAR) := '''';
+    BEGIN
+        FOR i IN 1..1000 LOOP
+            v_1000 := v_1000 || ''😀'';
+        END LOOP;
+        INSERT INTO utf8_encoding_test VALUES (
+            2,
+            ''😀🚀🎉'',
+            ''😀🚀🎉😀🚀🎉😀🚀🎉😀'',
+            v_1000,
+            N''😀🚀🎉'',
+            N''😀🚀🎉'',
+            TO_CLOB(''😀🚀🎉''),
+            TO_NCLOB(N''😀🚀🎉'')
+        );
+    END;
+')
+
+statement ok
+SELECT oracle_clear_cache();
+
+query ITTTTTT
+SELECT
+    id::INTEGER,
+    vc_byte,
+    vc_char_10,
+    rtrim(nc_col),
+    nvc_col,
+    clob_col,
+    nclob_col
+FROM ora_types.duckdb_test.utf8_encoding_test
+ORDER BY id
+----
+1	ąśćżźęółć	ĄŚĆŻŹĘÓŁĆ	ąśćżźęółć	ąśćżźęółć	ąśćżźęółć	ĄŚĆŻŹĘÓŁĆ
+2	😀🚀🎉	😀🚀🎉😀🚀🎉😀🚀🎉😀	😀🚀🎉	😀🚀🎉	😀🚀🎉	😀🚀🎉
+
+query IIIIIIIII
+SELECT
+    id::INTEGER,
+    length(vc_byte),
+    strlen(vc_byte),
+    length(vc_char_10),
+    strlen(vc_char_10),
+    length(vc_char_1000),
+    strlen(vc_char_1000),
+    (vc_char_1000 = CASE WHEN id = 1 THEN 'ąśćżźęółć ĄŚĆŻŹĘÓŁĆ' ELSE repeat('😀', 1000) END)::INTEGER,
+    CASE WHEN id = 1 THEN (length(nc_col) = 10)::INTEGER ELSE 1 END
+FROM ora_types.duckdb_test.utf8_encoding_test
+ORDER BY id
+----
+1	9	18	9	18	19	37	1	1
+2	3	12	10	40	1000	4000	1	1
+
+query ITTTTTT
+SELECT
+    id::INTEGER,
+    vc_byte,
+    vc_char_10,
+    rtrim(nc_col),
+    nvc_col,
+    clob_col,
+    nclob_col
+FROM oracle_query(
+    oracle_type_conn(),
+    'SELECT id, vc_byte, vc_char_10, nc_col, nvc_col, clob_col, nclob_col FROM utf8_encoding_test ORDER BY id'
+)
+----
+1	ąśćżźęółć	ĄŚĆŻŹĘÓŁĆ	ąśćżźęółć	ąśćżźęółć	ąśćżźęółć	ĄŚĆŻŹĘÓŁĆ
+2	😀🚀🎉	😀🚀🎉😀🚀🎉😀🚀🎉😀	😀🚀🎉	😀🚀🎉	😀🚀🎉	😀🚀🎉
+
+query IIIIIIIII
+SELECT
+    id::INTEGER,
+    length(vc_byte),
+    strlen(vc_byte),
+    length(vc_char_10),
+    strlen(vc_char_10),
+    length(vc_char_1000),
+    strlen(vc_char_1000),
+    (vc_char_1000 = CASE WHEN id = 1 THEN 'ąśćżźęółć ĄŚĆŻŹĘÓŁĆ' ELSE repeat('😀', 1000) END)::INTEGER,
+    CASE WHEN id = 1 THEN (length(nc_col) = 10)::INTEGER ELSE 1 END
+FROM oracle_query(
+    oracle_type_conn(),
+    'SELECT id, vc_byte, vc_char_10, vc_char_1000, nc_col FROM utf8_encoding_test ORDER BY id'
+)
+----
+1	9	18	9	18	19	37	1	1
+2	3	12	10	40	1000	4000	1	1
+
+statement ok
+SELECT oracle_execute(oracle_type_conn(), 'DROP TABLE utf8_encoding_test')
 
 statement ok
 DETACH ora_types;

@@ -3,6 +3,7 @@
 #include "oracle_connection_manager.hpp"
 #include "oracle_connection_resolver.hpp"
 #include "oracle_debug_stats.hpp"
+#include "oracle_oci_api.hpp"
 #include "oracle_pushdown.hpp"
 #include "oracle_secret.hpp"
 #include "oracle_table_function.hpp"
@@ -12,12 +13,13 @@
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/function/scalar_function.hpp"
 #include "duckdb/parser/parsed_data/create_scalar_function_info.hpp"
-#include "oracle_oci_api.hpp"
 #include <cstdio>
 
 namespace duckdb {
 
-static void OracleExecuteFunction(DataChunk &args, ExpressionState &state, Vector &result) {
+namespace {
+
+void OracleExecuteFunction(DataChunk &args, ExpressionState &state, Vector &result) {
 	RejectOracleWriteInExplicitTransaction(state.GetContext());
 
 	UnifiedVectorFormat conn_format;
@@ -48,7 +50,7 @@ static void OracleExecuteFunction(DataChunk &args, ExpressionState &state, Vecto
 			continue;
 		}
 
-		if (getenv("ORACLE_DEBUG")) {
+		if (OracleDebugEnabled()) {
 			fprintf(stderr, "[oracle] execute start: %s\n", sql_statement.c_str());
 		}
 
@@ -62,28 +64,28 @@ static void OracleExecuteFunction(DataChunk &args, ExpressionState &state, Vecto
 		                                                               resolved.settings);
 		auto ctx = conn_handle->Get();
 
-		auto stmthp = AllocateOCIStatement(ctx->envhp, ctx->errhp, "Failed to allocate OCI statement handle");
+		auto stmthp =
+		    PrepareOCIStatement(ctx->svchp, ctx->errhp, sql_statement, "Failed to prepare OCI statement", OCI_DEFAULT);
 
-		ub4 call_timeout_ms = static_cast<ub4>(resolved.settings.call_timeout_ms);
-		if (call_timeout_ms > 0) {
-			CheckOCIOptionalAttributeORA24315(
-			    OCIAttrSet(stmthp.get(), OCI_HTYPE_STMT, &call_timeout_ms, 0, OCI_ATTR_CALL_TIMEOUT, ctx->errhp),
-			    ctx->errhp, "Failed to set OCI statement call timeout");
-		}
-
-		sword status =
-		    OCIStmtPrepare(stmthp.get(), ctx->errhp, reinterpret_cast<const OraText *>(sql_statement.c_str()),
-		                   sql_statement.size(), OCI_NTV_SYNTAX, OCI_DEFAULT);
-		CheckOCIError(status, ctx->errhp, "Failed to prepare OCI statement");
+		ub4 call_timeout_ms = static_cast<ub4>(OracleEffectiveCallTimeoutMs(resolved.settings));
+		CheckOCIOptionalAttributeORA24315(
+		    OCIAttrSet(stmthp.get(), OCI_HTYPE_STMT, &call_timeout_ms, 0, OCI_ATTR_CALL_TIMEOUT, ctx->errhp),
+		    ctx->errhp, "Failed to set OCI statement call timeout");
 
 		ub2 stmt_type = 0;
 		CheckOCIError(OCIAttrGet(stmthp.get(), OCI_HTYPE_STMT, &stmt_type, nullptr, OCI_ATTR_STMT_TYPE, ctx->errhp),
 		              ctx->errhp, "Failed to get OCI statement type");
+		const bool is_dml = (stmt_type == OCI_STMT_UPDATE || stmt_type == OCI_STMT_DELETE ||
+		                     stmt_type == OCI_STMT_INSERT || stmt_type == OCI_STMT_MERGE);
+		if (!is_dml) {
+			stmthp.get_deleter().release_mode = OCI_STRLS_CACHE_DELETE;
+		}
 		if (stmt_type == OCI_STMT_SELECT) {
 			throw InvalidInputException("oracle_execute does not support SELECT statements; use oracle_query instead");
 		}
 
-		status = OCIStmtExecute(ctx->svchp, stmthp.get(), ctx->errhp, 1, 0, nullptr, nullptr, OCI_COMMIT_ON_SUCCESS);
+		sword status =
+		    OCIStmtExecute(ctx->svchp, stmthp.get(), ctx->errhp, 1, 0, nullptr, nullptr, OCI_COMMIT_ON_SUCCESS);
 		CheckOCIError(status, ctx->errhp, "Failed to execute OCI statement");
 
 		ub8 row_count = 0;
@@ -99,12 +101,9 @@ static void OracleExecuteFunction(DataChunk &args, ExpressionState &state, Vecto
 		}
 
 		auto row_count_str = std::to_string(row_count);
-		if (getenv("ORACLE_DEBUG")) {
+		if (OracleDebugEnabled()) {
 			fprintf(stderr, "[oracle] execute stmt_type: %d, row_count: %s\n", stmt_type, row_count_str.c_str());
 		}
-
-		bool is_dml = (stmt_type == OCI_STMT_UPDATE || stmt_type == OCI_STMT_DELETE || stmt_type == OCI_STMT_INSERT ||
-		               stmt_type == OCI_STMT_MERGE);
 
 		string result_msg;
 		if (row_count > 0 || is_dml) {
@@ -114,7 +113,7 @@ static void OracleExecuteFunction(DataChunk &args, ExpressionState &state, Vecto
 			result_msg = "Statement executed successfully";
 		}
 
-		if (getenv("ORACLE_DEBUG")) {
+		if (OracleDebugEnabled()) {
 			fprintf(stderr, "[oracle] execute success: %s\n", result_msg.c_str());
 		}
 
@@ -122,20 +121,20 @@ static void OracleExecuteFunction(DataChunk &args, ExpressionState &state, Vecto
 	}
 }
 
-static void OracleClearCache(DataChunk &, ExpressionState &, Vector &result) {
+void OracleClearCache(DataChunk &, ExpressionState &, Vector &result) {
 	OracleCatalogState::ClearAllCaches();
 	OracleConnectionManager::Instance().Clear();
 	result.SetValue(0, Value("oracle caches cleared"));
 	result.SetVectorType(VectorType::CONSTANT_VECTOR);
 }
 
-static void OracleDebugResetStatsFunction(DataChunk &, ExpressionState &, Vector &result) {
+void OracleDebugResetStatsFunction(DataChunk &, ExpressionState &, Vector &result) {
 	OracleDebugResetStats();
 	result.SetValue(0, Value("oracle debug stats reset"));
 	result.SetVectorType(VectorType::CONSTANT_VECTOR);
 }
 
-static void OracleDebugCounterFunction(DataChunk &args, ExpressionState &, Vector &result) {
+void OracleDebugCounterFunction(DataChunk &args, ExpressionState &, Vector &result) {
 	result.SetVectorType(VectorType::FLAT_VECTOR);
 	auto count = args.size();
 	for (idx_t i = 0; i < count; i++) {
@@ -148,12 +147,12 @@ static void OracleDebugCounterFunction(DataChunk &args, ExpressionState &, Vecto
 	}
 }
 
-static void OracleDebugLastQueryFunction(DataChunk &, ExpressionState &, Vector &result) {
+void OracleDebugLastQueryFunction(DataChunk &, ExpressionState &, Vector &result) {
 	result.SetValue(0, Value(OracleDebugGetLastQuery()));
 	result.SetVectorType(VectorType::CONSTANT_VECTOR);
 }
 
-static void OracleDebugPartitionMetadataFunction(DataChunk &args, ExpressionState &state, Vector &result) {
+void OracleDebugPartitionMetadataFunction(DataChunk &args, ExpressionState &state, Vector &result) {
 	result.SetVectorType(VectorType::FLAT_VECTOR);
 	auto count = args.size();
 	for (idx_t i = 0; i < count; i++) {
@@ -182,6 +181,8 @@ static void OracleDebugPartitionMetadataFunction(DataChunk &args, ExpressionStat
 		result.SetValue(i, Value(transient_state.LoadPartitionMetadata(schema, table).ToDebugString()));
 	}
 }
+
+} // namespace
 
 void RegisterOracleFunctions(ExtensionLoader &loader) {
 	SecretType secret_type;

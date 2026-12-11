@@ -1,26 +1,36 @@
 #include "oracle_type_conversion.hpp"
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/operator/cast_operators.hpp"
+#include "duckdb/common/operator/decimal_cast_operators.hpp"
 #include "duckdb/common/string_util.hpp"
+#include "duckdb/common/types/decimal.hpp"
 #include "duckdb/common/types/timestamp.hpp"
 #include <cmath>
 
 namespace duckdb {
+
+namespace {
+
+struct OracleConversionContext {
+	const string &column_name;
+	const string &oracle_type;
+	const LogicalType &duckdb_type;
+	idx_t row_index;
+};
 
 struct OracleSlice {
 	const char *ptr;
 	size_t len;
 };
 
-static inline OracleSlice RawSlice(const char *data, ub2 length) {
+inline OracleSlice RawSlice(const char *data, ub2 length) {
 	if (!data || length == 0) {
 		return {"", 0};
 	}
-	size_t actual_len = (data[length - 1] == '\0') ? static_cast<size_t>(length - 1) : static_cast<size_t>(length);
-	return {data, actual_len};
+	return {data, static_cast<size_t>(length)};
 }
 
-static inline OracleSlice TrimmedSlice(const char *data, ub2 length) {
+inline OracleSlice TrimmedSlice(const char *data, ub2 length) {
 	auto s = RawSlice(data, length);
 	while (s.len > 0 && StringUtil::CharacterIsSpace(*s.ptr)) {
 		s.ptr++;
@@ -32,33 +42,293 @@ static inline OracleSlice TrimmedSlice(const char *data, ub2 length) {
 	return s;
 }
 
-static string ReadOracleString(const char *data, ub2 length) {
+string ReadOracleString(const char *data, ub2 length) {
 	auto s = RawSlice(data, length);
 	return string(s.ptr, s.len);
 }
 
-static string ConversionPrefix(const OracleConversionContext &context) {
+string ConversionPrefix(const OracleConversionContext &context) {
 	auto row_str = std::to_string(context.row_index);
 	return StringUtil::Format("Failed to convert Oracle value for column \"%s\" (Oracle %s -> DuckDB %s, row %s)",
 	                          context.column_name.c_str(), context.oracle_type.c_str(), context.duckdb_type.ToString(),
 	                          row_str.c_str());
 }
 
-static string DisplayValue(const string &value) {
+string DisplayValue(const string &value) {
 	if (value.size() <= 160) {
 		return value;
 	}
 	return value.substr(0, 160) + "...";
 }
 
-static void ThrowConversionError(const OracleConversionContext &context, const string &value, const string &reason) {
+void ThrowConversionError(const OracleConversionContext &context, const string &value, const string &reason) {
 	throw InvalidInputException("%s: %s. Value: \"%s\"", ConversionPrefix(context).c_str(), reason.c_str(),
 	                            DisplayValue(value).c_str());
 }
 
-static string TrimmedText(const char *data, ub2 length) {
-	auto s = TrimmedSlice(data, length);
-	return string(s.ptr, s.len);
+int64_t ParseBigInt(OracleSlice slice, const OracleConversionContext &context) {
+	int64_t result = 0;
+	if (slice.len == 0 ||
+	    !TryCast::Operation<string_t, int64_t>(string_t(slice.ptr, static_cast<uint32_t>(slice.len)), result)) {
+		ThrowConversionError(context, string(slice.ptr, slice.len), "expected BIGINT literal");
+	}
+	return result;
+}
+
+float ParseFloat(OracleSlice slice, const OracleConversionContext &context) {
+	double dval = 0;
+	if (slice.len == 0 ||
+	    !TryCast::Operation<string_t, double>(string_t(slice.ptr, static_cast<uint32_t>(slice.len)), dval)) {
+		ThrowConversionError(context, string(slice.ptr, slice.len), "expected FLOAT literal");
+	}
+	float result = static_cast<float>(dval);
+	if (std::isfinite(dval) && !std::isfinite(result)) {
+		ThrowConversionError(context, string(slice.ptr, slice.len), "FLOAT literal out of range");
+	}
+	return result;
+}
+
+double ParseDouble(OracleSlice slice, const OracleConversionContext &context) {
+	double result = 0;
+	if (slice.len == 0 ||
+	    !TryCast::Operation<string_t, double>(string_t(slice.ptr, static_cast<uint32_t>(slice.len)), result)) {
+		ThrowConversionError(context, string(slice.ptr, slice.len), "expected DOUBLE literal");
+	}
+	return result;
+}
+
+timestamp_t ParseTimestamp(OracleSlice slice, const OracleConversionContext &context) {
+	if (slice.len == 0) {
+		ThrowConversionError(context, string(), "expected TIMESTAMP literal");
+	}
+	timestamp_t result;
+	if (Timestamp::TryConvertTimestamp(slice.ptr, slice.len, result, true) == TimestampCastResult::SUCCESS) {
+		return result;
+	}
+	string value(slice.ptr, slice.len);
+	try {
+		return Timestamp::FromString(value, true);
+	} catch (const std::exception &ex) {
+		ThrowConversionError(context, value, "expected TIMESTAMP literal: " + string(ex.what()));
+	}
+	throw InternalException("unreachable TIMESTAMP conversion path");
+}
+
+template <class T>
+T ParseDecimalDirect(OracleSlice slice, uint8_t width, uint8_t scale, const OracleConversionContext &context) {
+	T parsed {};
+	if (slice.len == 0 || !TryDecimalStringCast<T>(slice.ptr, slice.len, parsed, width, scale)) {
+		ThrowConversionError(context, string(slice.ptr, slice.len), "expected DECIMAL literal");
+	}
+	return parsed;
+}
+
+template <class T>
+void PopulateDecimalColumn(Vector &output_vector, idx_t row_count, const char *col_buf, ub4 element_size,
+                           const vector<sb2> &indicators, const vector<ub2> &return_lens,
+                           const LogicalType &target_type, const string &column_name, const string &oracle_type) {
+	const auto width = DecimalType::GetWidth(target_type);
+	const auto scale = DecimalType::GetScale(target_type);
+	const auto stride = static_cast<size_t>(element_size);
+	auto *target_data = FlatVector::GetDataMutable<T>(output_vector);
+	OracleConversionContext conversion_context {column_name, oracle_type, target_type, 0};
+	for (idx_t row_idx = 0; row_idx < row_count; row_idx++) {
+		if (indicators[row_idx] == -1) {
+			FlatVector::SetNull(output_vector, row_idx, true);
+			continue;
+		}
+		const char *ptr = col_buf + (static_cast<size_t>(row_idx) * stride);
+		auto slice = TrimmedSlice(ptr, return_lens[row_idx]);
+		conversion_context.row_index = row_idx;
+		target_data[row_idx] = ParseDecimalDirect<T>(slice, width, scale, conversion_context);
+	}
+}
+
+Value ParseVectorJsonToList(const string &json_str, const LogicalType &target_type,
+                            const OracleConversionContext &context) {
+	const auto &child_type = ListType::GetChildType(target_type);
+	vector<Value> elements;
+	try {
+		ParseOracleVectorElements(json_str, child_type, 0, elements);
+	} catch (const std::exception &ex) {
+		ThrowConversionError(context, json_str, ex.what());
+	}
+	return Value::LIST(child_type, std::move(elements));
+}
+
+} // namespace
+
+void PopulateOracleOutputColumn(ClientContext &context, Vector &output_vector, idx_t row_count, const char *col_buf,
+                                ub4 element_size, const vector<sb2> &indicators, const vector<ub2> &return_lens,
+                                const LogicalType &target_type, const string &column_name, const string &oracle_type) {
+	if (row_count == 0) {
+		return;
+	}
+	const auto stride = static_cast<size_t>(element_size);
+	switch (target_type.id()) {
+	case LogicalTypeId::VARCHAR: {
+		auto *target_data = FlatVector::GetDataMutable<string_t>(output_vector);
+		for (idx_t row_idx = 0; row_idx < row_count; row_idx++) {
+			if (indicators[row_idx] == -1) {
+				FlatVector::SetNull(output_vector, row_idx, true);
+				continue;
+			}
+			const char *ptr = col_buf + (static_cast<size_t>(row_idx) * stride);
+			auto slice = RawSlice(ptr, return_lens[row_idx]);
+			target_data[row_idx] = StringVector::AddString(output_vector, slice.ptr, slice.len);
+		}
+		break;
+	}
+	case LogicalTypeId::BLOB: {
+		auto *target_data = FlatVector::GetDataMutable<string_t>(output_vector);
+		for (idx_t row_idx = 0; row_idx < row_count; row_idx++) {
+			if (indicators[row_idx] == -1) {
+				FlatVector::SetNull(output_vector, row_idx, true);
+				continue;
+			}
+			const char *ptr = col_buf + (static_cast<size_t>(row_idx) * stride);
+			auto slice = RawSlice(ptr, return_lens[row_idx]);
+			target_data[row_idx] =
+			    StringVector::AddStringOrBlob(output_vector, string_t(slice.ptr, static_cast<uint32_t>(slice.len)));
+		}
+		break;
+	}
+	case LogicalTypeId::BIGINT: {
+		auto *target_data = FlatVector::GetDataMutable<int64_t>(output_vector);
+		OracleConversionContext conversion_context {column_name, oracle_type, target_type, 0};
+		for (idx_t row_idx = 0; row_idx < row_count; row_idx++) {
+			if (indicators[row_idx] == -1) {
+				FlatVector::SetNull(output_vector, row_idx, true);
+				continue;
+			}
+			const char *ptr = col_buf + (static_cast<size_t>(row_idx) * stride);
+			auto slice = TrimmedSlice(ptr, return_lens[row_idx]);
+			conversion_context.row_index = row_idx;
+			target_data[row_idx] = ParseBigInt(slice, conversion_context);
+		}
+		break;
+	}
+	case LogicalTypeId::FLOAT: {
+		auto *target_data = FlatVector::GetDataMutable<float>(output_vector);
+		OracleConversionContext conversion_context {column_name, oracle_type, target_type, 0};
+		for (idx_t row_idx = 0; row_idx < row_count; row_idx++) {
+			if (indicators[row_idx] == -1) {
+				FlatVector::SetNull(output_vector, row_idx, true);
+				continue;
+			}
+			const char *ptr = col_buf + (static_cast<size_t>(row_idx) * stride);
+			auto slice = TrimmedSlice(ptr, return_lens[row_idx]);
+			conversion_context.row_index = row_idx;
+			target_data[row_idx] = ParseFloat(slice, conversion_context);
+		}
+		break;
+	}
+	case LogicalTypeId::DOUBLE: {
+		auto *target_data = FlatVector::GetDataMutable<double>(output_vector);
+		OracleConversionContext conversion_context {column_name, oracle_type, target_type, 0};
+		for (idx_t row_idx = 0; row_idx < row_count; row_idx++) {
+			if (indicators[row_idx] == -1) {
+				FlatVector::SetNull(output_vector, row_idx, true);
+				continue;
+			}
+			const char *ptr = col_buf + (static_cast<size_t>(row_idx) * stride);
+			auto slice = TrimmedSlice(ptr, return_lens[row_idx]);
+			conversion_context.row_index = row_idx;
+			target_data[row_idx] = ParseDouble(slice, conversion_context);
+		}
+		break;
+	}
+	case LogicalTypeId::DECIMAL: {
+		switch (target_type.InternalType()) {
+		case PhysicalType::INT16:
+			PopulateDecimalColumn<int16_t>(output_vector, row_count, col_buf, element_size, indicators, return_lens,
+			                               target_type, column_name, oracle_type);
+			break;
+		case PhysicalType::INT32:
+			PopulateDecimalColumn<int32_t>(output_vector, row_count, col_buf, element_size, indicators, return_lens,
+			                               target_type, column_name, oracle_type);
+			break;
+		case PhysicalType::INT64:
+			PopulateDecimalColumn<int64_t>(output_vector, row_count, col_buf, element_size, indicators, return_lens,
+			                               target_type, column_name, oracle_type);
+			break;
+		case PhysicalType::INT128:
+			PopulateDecimalColumn<hugeint_t>(output_vector, row_count, col_buf, element_size, indicators, return_lens,
+			                                 target_type, column_name, oracle_type);
+			break;
+		default:
+			throw InternalException("unsupported DECIMAL physical type");
+		}
+		break;
+	}
+	case LogicalTypeId::TIMESTAMP:
+	case LogicalTypeId::TIMESTAMP_TZ: {
+		auto *target_data = FlatVector::GetDataMutable<timestamp_t>(output_vector);
+		OracleConversionContext conversion_context {column_name, oracle_type, target_type, 0};
+		for (idx_t row_idx = 0; row_idx < row_count; row_idx++) {
+			if (indicators[row_idx] == -1) {
+				FlatVector::SetNull(output_vector, row_idx, true);
+				continue;
+			}
+			const char *ptr = col_buf + (static_cast<size_t>(row_idx) * stride);
+			auto slice = TrimmedSlice(ptr, return_lens[row_idx]);
+			conversion_context.row_index = row_idx;
+			target_data[row_idx] = ParseTimestamp(slice, conversion_context);
+		}
+		break;
+	}
+	case LogicalTypeId::LIST: {
+		OracleConversionContext conversion_context {column_name, oracle_type, target_type, 0};
+		for (idx_t row_idx = 0; row_idx < row_count; row_idx++) {
+			if (indicators[row_idx] == -1) {
+				FlatVector::SetNull(output_vector, row_idx, true);
+				continue;
+			}
+			const char *ptr = col_buf + (static_cast<size_t>(row_idx) * stride);
+			auto value = ReadOracleString(ptr, return_lens[row_idx]);
+			conversion_context.row_index = row_idx;
+			output_vector.SetValue(row_idx, ParseVectorJsonToList(value, target_type, conversion_context));
+		}
+		break;
+	}
+	case LogicalTypeId::GEOMETRY: {
+		for (idx_t row_idx = 0; row_idx < row_count; row_idx++) {
+			if (indicators[row_idx] == -1) {
+				FlatVector::SetNull(output_vector, row_idx, true);
+				continue;
+			}
+			const char *ptr = col_buf + (static_cast<size_t>(row_idx) * stride);
+			auto value = ReadOracleString(ptr, return_lens[row_idx]);
+			try {
+				output_vector.SetValue(row_idx, Value(value).CastAs(context, target_type));
+			} catch (const std::exception &ex) {
+				OracleConversionContext conversion_context {column_name, oracle_type, target_type, row_idx};
+				throw InvalidInputException(
+				    "%s: GEOMETRY conversion failed; load the spatial extension or verify valid WKT input. Value: "
+				    "\"%s\". Cause: %s",
+				    ConversionPrefix(conversion_context).c_str(), DisplayValue(value).c_str(), ex.what());
+			}
+		}
+		break;
+	}
+	default: {
+		for (idx_t row_idx = 0; row_idx < row_count; row_idx++) {
+			if (indicators[row_idx] == -1) {
+				FlatVector::SetNull(output_vector, row_idx, true);
+				continue;
+			}
+			const char *ptr = col_buf + (static_cast<size_t>(row_idx) * stride);
+			auto value = ReadOracleString(ptr, return_lens[row_idx]);
+			try {
+				output_vector.SetValue(row_idx, Value(value).DefaultCastAs(target_type));
+			} catch (const std::exception &ex) {
+				OracleConversionContext conversion_context {column_name, oracle_type, target_type, row_idx};
+				ThrowConversionError(conversion_context, value, "unsupported target conversion: " + string(ex.what()));
+			}
+		}
+		break;
+	}
+	}
 }
 
 bool TryParseOracleMetadataInt(const string &raw, int32_t &out) {
@@ -80,63 +350,6 @@ bool TryParseOracleMetadataIndex(const string &raw, idx_t &out) {
 	}
 	out = static_cast<idx_t>(parsed);
 	return true;
-}
-
-static int64_t ParseBigInt(OracleSlice slice, const OracleConversionContext &context) {
-	int64_t result = 0;
-	if (slice.len == 0 ||
-	    !TryCast::Operation<string_t, int64_t>(string_t(slice.ptr, static_cast<uint32_t>(slice.len)), result)) {
-		ThrowConversionError(context, string(slice.ptr, slice.len), "expected BIGINT literal");
-	}
-	return result;
-}
-
-static float ParseFloat(OracleSlice slice, const OracleConversionContext &context) {
-	double dval = 0;
-	if (slice.len == 0 ||
-	    !TryCast::Operation<string_t, double>(string_t(slice.ptr, static_cast<uint32_t>(slice.len)), dval)) {
-		ThrowConversionError(context, string(slice.ptr, slice.len), "expected FLOAT literal");
-	}
-	float result = static_cast<float>(dval);
-	if (std::isfinite(dval) && !std::isfinite(result)) {
-		ThrowConversionError(context, string(slice.ptr, slice.len), "FLOAT literal out of range");
-	}
-	return result;
-}
-
-static double ParseDouble(OracleSlice slice, const OracleConversionContext &context) {
-	double result = 0;
-	if (slice.len == 0 ||
-	    !TryCast::Operation<string_t, double>(string_t(slice.ptr, static_cast<uint32_t>(slice.len)), result)) {
-		ThrowConversionError(context, string(slice.ptr, slice.len), "expected DOUBLE literal");
-	}
-	return result;
-}
-
-static timestamp_t ParseTimestamp(OracleSlice slice, const OracleConversionContext &context) {
-	if (slice.len == 0) {
-		ThrowConversionError(context, string(), "expected TIMESTAMP literal");
-	}
-	timestamp_t result;
-	if (Timestamp::TryConvertTimestamp(slice.ptr, slice.len, result, true) == TimestampCastResult::SUCCESS) {
-		return result;
-	}
-	string value(slice.ptr, slice.len);
-	try {
-		return Timestamp::FromString(value, true);
-	} catch (const std::exception &ex) {
-		ThrowConversionError(context, value, "expected TIMESTAMP literal: " + string(ex.what()));
-	}
-	throw InternalException("unreachable TIMESTAMP conversion path");
-}
-
-static Value ParseDecimal(const string &value, const LogicalType &target_type, const OracleConversionContext &context) {
-	try {
-		return Value(value).DefaultCastAs(target_type);
-	} catch (const std::exception &ex) {
-		ThrowConversionError(context, value, "expected DECIMAL literal: " + string(ex.what()));
-	}
-	throw InternalException("unreachable DECIMAL conversion path");
 }
 
 void ParseOracleVectorElements(const string &text, const LogicalType &element_type, idx_t expected_dims,
@@ -216,91 +429,6 @@ void ParseOracleVectorElements(const string &text, const LogicalType &element_ty
 		auto actual_str = std::to_string(elements.size());
 		throw InvalidInputException("Oracle VECTOR dimension mismatch: expected %s, got %s", expected_str.c_str(),
 		                            actual_str.c_str());
-	}
-}
-
-static Value ParseVectorJsonToList(const string &json_str, const LogicalType &target_type,
-                                   const OracleConversionContext &context) {
-	const auto &child_type = ListType::GetChildType(target_type);
-	vector<Value> elements;
-	try {
-		ParseOracleVectorElements(json_str, child_type, 0, elements);
-	} catch (const std::exception &ex) {
-		ThrowConversionError(context, json_str, ex.what());
-	}
-	return Value::LIST(child_type, std::move(elements));
-}
-
-static void SetStringLikeValue(Vector &output_vector, idx_t row_index, const char *data, ub2 length) {
-	auto slice = RawSlice(data, length);
-	auto target_data = FlatVector::GetDataMutable<string_t>(output_vector);
-	if (output_vector.GetType().id() == LogicalTypeId::BLOB) {
-		target_data[row_index] =
-		    StringVector::AddStringOrBlob(output_vector, string_t(slice.ptr, static_cast<uint32_t>(slice.len)));
-	} else {
-		target_data[row_index] = StringVector::AddString(output_vector, slice.ptr, slice.len);
-	}
-}
-
-void SetOracleOutputValue(ClientContext &context, Vector &output_vector, idx_t row_index, const char *data, ub2 length,
-                          const LogicalType &target_type, const OracleConversionContext &conversion_context) {
-	switch (target_type.id()) {
-	case LogicalTypeId::VARCHAR:
-	case LogicalTypeId::BLOB:
-		SetStringLikeValue(output_vector, row_index, data, length);
-		break;
-	case LogicalTypeId::BIGINT: {
-		auto slice = TrimmedSlice(data, length);
-		FlatVector::GetDataMutable<int64_t>(output_vector)[row_index] = ParseBigInt(slice, conversion_context);
-		break;
-	}
-	case LogicalTypeId::FLOAT: {
-		auto slice = TrimmedSlice(data, length);
-		FlatVector::GetDataMutable<float>(output_vector)[row_index] = ParseFloat(slice, conversion_context);
-		break;
-	}
-	case LogicalTypeId::DOUBLE: {
-		auto slice = TrimmedSlice(data, length);
-		FlatVector::GetDataMutable<double>(output_vector)[row_index] = ParseDouble(slice, conversion_context);
-		break;
-	}
-	case LogicalTypeId::DECIMAL: {
-		auto value = TrimmedText(data, length);
-		output_vector.SetValue(row_index, ParseDecimal(value, target_type, conversion_context));
-		break;
-	}
-	case LogicalTypeId::TIMESTAMP:
-	case LogicalTypeId::TIMESTAMP_TZ: {
-		auto slice = TrimmedSlice(data, length);
-		FlatVector::GetDataMutable<timestamp_t>(output_vector)[row_index] = ParseTimestamp(slice, conversion_context);
-		break;
-	}
-	case LogicalTypeId::LIST: {
-		auto value = ReadOracleString(data, length);
-		output_vector.SetValue(row_index, ParseVectorJsonToList(value, target_type, conversion_context));
-		break;
-	}
-	case LogicalTypeId::GEOMETRY: {
-		auto value = ReadOracleString(data, length);
-		try {
-			output_vector.SetValue(row_index, Value(value).CastAs(context, target_type));
-		} catch (const std::exception &ex) {
-			throw InvalidInputException(
-			    "%s: GEOMETRY conversion failed; load the spatial extension or verify valid WKT input. Value: \"%s\". "
-			    "Cause: %s",
-			    ConversionPrefix(conversion_context).c_str(), DisplayValue(value).c_str(), ex.what());
-		}
-		break;
-	}
-	default: {
-		auto value = ReadOracleString(data, length);
-		try {
-			output_vector.SetValue(row_index, Value(value).DefaultCastAs(target_type));
-		} catch (const std::exception &ex) {
-			ThrowConversionError(conversion_context, value, "unsupported target conversion: " + string(ex.what()));
-		}
-		break;
-	}
 	}
 }
 

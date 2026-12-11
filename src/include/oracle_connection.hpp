@@ -28,6 +28,7 @@ public:
 
 private:
 	std::shared_ptr<OracleConnectionHandle> conn_handle;
+	idx_t call_timeout_ms = DEFAULT_ORACLE_CALL_TIMEOUT_MS;
 };
 
 } // namespace duckdb

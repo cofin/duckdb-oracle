@@ -8,10 +8,10 @@
 #include "oracle_oci_api.hpp"
 #include "oracle_settings.hpp"
 #include "oracle_connection_manager.hpp"
+#include "oracle_utils.hpp"
 
 namespace duckdb {
 
-class OracleCatalogState;
 class TableCatalogEntry;
 
 struct OracleBindData : public FunctionData {
@@ -23,6 +23,7 @@ struct OracleBindData : public FunctionData {
 	string direct_select_list_sql;
 	vector<ub2> oci_types;
 	vector<ub4> oci_sizes;
+	vector<ub1> charset_forms;
 	vector<string> oracle_type_names;
 	vector<bool> pushdown_eligible;
 	vector<string> pushdown_clauses;
@@ -46,7 +47,7 @@ struct OracleScanState : public GlobalTableFunctionState {
 	vector<vector<sb2>> indicators;
 	vector<vector<ub2>> return_lens;
 	vector<OCIDefine *> defines;
-	std::shared_ptr<OCIStmt> stmt;
+	OCIStmtPtr stmt;
 	OCIError *err = nullptr;
 	vector<idx_t> column_mapping;
 	vector<idx_t> active_bind_cols;
@@ -77,12 +78,6 @@ optional_ptr<TableCatalogEntry> OracleGetTableEntry(optional_ptr<const FunctionD
 unique_ptr<NodeStatistics> OracleCardinality(ClientContext &context, const FunctionData *bind_data);
 
 InsertionOrderPreservingMap<string> OracleToString(TableFunctionToStringInput &input);
-
-unique_ptr<FunctionData> OracleBindInternal(ClientContext &context, const string &connection_string,
-                                            const string &query, vector<LogicalType> &return_types,
-                                            vector<string> &names, OracleBindData *bind_data_ptr = nullptr,
-                                            OracleCatalogState *state = nullptr, bool reject_bare_identifier = false,
-                                            const char *surface = "Oracle table function");
 
 void OracleQueryFunction(ClientContext &context, TableFunctionInput &data, DataChunk &output);
 

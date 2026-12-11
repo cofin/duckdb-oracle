@@ -347,3 +347,76 @@ SELECT oracle_execute(oracle_test_conn(), 'DROP TABLE write_number_dst')
 
 statement ok
 SELECT oracle_execute(oracle_test_conn(), 'DROP TABLE write_number_fidelity')
+
+# UTF-8 Polish diacritics, 4-byte emoji, VARCHAR2(1000 CHAR), and NCHAR/NVARCHAR2/NCLOB write round-trips
+statement ok
+SELECT oracle_execute(oracle_test_conn(), '
+    BEGIN
+        EXECUTE IMMEDIATE ''DROP TABLE write_utf8_types'';
+    EXCEPTION
+        WHEN OTHERS THEN
+            IF SQLCODE <> -942 THEN
+                RAISE;
+            END IF;
+    END;
+')
+
+statement ok
+SELECT oracle_execute(oracle_test_conn(), '
+    CREATE TABLE write_utf8_types (
+        id NUMBER PRIMARY KEY,
+        vc_col VARCHAR2(100 CHAR),
+        vc_max VARCHAR2(1000 CHAR),
+        nc_col NCHAR(10),
+        nvc_col NVARCHAR2(50),
+        nclob_col NCLOB
+    )
+')
+
+statement ok
+SELECT oracle_clear_cache();
+
+statement ok
+INSERT INTO ora.write_utf8_types (id, vc_col, vc_max, nc_col, nvc_col, nclob_col)
+VALUES
+    (1, 'ąśćżźęółć', 'ąśćżźęółć', 'ąśćżźęółć', 'ąśćżźęółć', 'ąśćżźęółć'),
+    (2, 'ĄŚĆŻŹĘÓŁĆ', 'ĄŚĆŻŹĘÓŁĆ', 'ĄŚĆŻŹĘÓŁĆ', 'ĄŚĆŻŹĘÓŁĆ', 'ĄŚĆŻŹĘÓŁĆ'),
+    (3, '😀🚀🎉', repeat('😀', 1000), '😀🚀🎉', '😀🚀🎉', '😀🚀🎉');
+
+query ITTTTIII
+SELECT
+    id::INTEGER,
+    vc_col,
+    rtrim(nc_col),
+    nvc_col,
+    nclob_col,
+    length(vc_max),
+    strlen(vc_max),
+    (vc_max = CASE WHEN id = 1 THEN 'ąśćżźęółć' WHEN id = 2 THEN 'ĄŚĆŻŹĘÓŁĆ' ELSE repeat('😀', 1000) END)::INTEGER
+FROM ora.write_utf8_types
+ORDER BY id;
+----
+1	ąśćżźęółć	ąśćżźęółć	ąśćżźęółć	ąśćżźęółć	9	18	1
+2	ĄŚĆŻŹĘÓŁĆ	ĄŚĆŻŹĘÓŁĆ	ĄŚĆŻŹĘÓŁĆ	ĄŚĆŻŹĘÓŁĆ	9	18	1
+3	😀🚀🎉	😀🚀🎉	😀🚀🎉	😀🚀🎉	1000	4000	1
+
+query IIIIIII
+SELECT
+    id::INTEGER,
+    vc_len::INTEGER,
+    vc_lenb::INTEGER,
+    nvc_len4::INTEGER,
+    nvc_lenb::INTEGER,
+    vmax_len::INTEGER,
+    vmax_lenb::INTEGER
+FROM oracle_query(
+    oracle_test_conn(),
+    'SELECT id, LENGTH(vc_col) AS vc_len, LENGTHB(vc_col) AS vc_lenb, LENGTH4(nvc_col) AS nvc_len4, LENGTHB(nvc_col) AS nvc_lenb, LENGTH(vc_max) AS vmax_len, LENGTHB(vc_max) AS vmax_lenb FROM write_utf8_types ORDER BY id'
+);
+----
+1	9	18	9	18	9	18
+2	9	18	9	18	9	18
+3	3	12	3	12	1000	4000
+
+statement ok
+SELECT oracle_execute(oracle_test_conn(), 'DROP TABLE write_utf8_types')

@@ -87,6 +87,7 @@ private:
 	void DetectOracleVersionInternal();
 
 	mutable std::mutex lock;
+	string configured_current_schema;
 	string current_schema;
 	OracleVersionInfo version_info;
 	bool version_detected = false;

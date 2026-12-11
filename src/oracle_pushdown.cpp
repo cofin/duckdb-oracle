@@ -20,15 +20,125 @@
 
 namespace duckdb {
 
-static string ColumnRefSQL(const string &col_name) {
+namespace {
+
+string ColumnRefSQL(const string &col_name) {
 	return KeywordHelper::WriteQuotedAndEscaped(col_name, '"');
 }
 
-static string OracleQuoteStringLiteral(const string &value) {
-	return "'" + StringUtil::Replace(value, "'", "''") + "'";
+bool IsNationalCharOracleType(const string &oracle_type_name) {
+	auto upper = StringUtil::Upper(oracle_type_name);
+	StringUtil::Trim(upper);
+	return upper == "NVARCHAR2" || upper == "NCHAR" || upper == "NATIONAL CHAR" || upper == "NATIONAL CHARACTER";
 }
 
-static bool ConstantToSQL(const Expression &expr, string &out_sql, const string &oracle_type_name = "") {
+string OracleQuoteStringLiteral(const string &value, bool national = false) {
+	return (national ? "N'" : "'") + StringUtil::Replace(value, "'", "''") + "'";
+}
+
+void AppendUnistrHex4(string &out, uint32_t code_unit) {
+	static constexpr char kHex[] = "0123456789ABCDEF";
+	out.push_back('\\');
+	out.push_back(kHex[(code_unit >> 12) & 0xF]);
+	out.push_back(kHex[(code_unit >> 8) & 0xF]);
+	out.push_back(kHex[(code_unit >> 4) & 0xF]);
+	out.push_back(kHex[code_unit & 0xF]);
+}
+
+bool TryQuoteOracleStringLiteral(const string &value, bool national, string &out_sql) {
+	static constexpr size_t kMaxOracleVarcharLiteralBytes = 4000;
+	static constexpr size_t kMaxOracleNCharLiteralBytes = 2000;
+	if (value.find('\0') != string::npos) {
+		return false;
+	}
+	if (!national) {
+		auto escaped = StringUtil::Replace(value, "'", "''");
+		if (escaped.size() > kMaxOracleVarcharLiteralBytes) {
+			return false;
+		}
+		out_sql = "'" + escaped + "'";
+		return true;
+	}
+	bool has_non_ascii = false;
+	for (unsigned char ch : value) {
+		if (ch >= 0x80) {
+			has_non_ascii = true;
+			break;
+		}
+	}
+	if (!has_non_ascii) {
+		auto escaped = StringUtil::Replace(value, "'", "''");
+		if (escaped.size() > kMaxOracleNCharLiteralBytes) {
+			return false;
+		}
+		out_sql = "N'" + escaped + "'";
+		return true;
+	}
+	string body;
+	body.reserve(MinValue<size_t>(value.size() * 2, kMaxOracleVarcharLiteralBytes));
+	for (size_t i = 0; i < value.size();) {
+		auto b0 = static_cast<unsigned char>(value[i]);
+		if (b0 < 0x80) {
+			if (b0 == '\'') {
+				body += "''";
+			} else if (b0 == '\\') {
+				body += "\\\\";
+			} else if (b0 < 0x20 || b0 == 0x7F) {
+				AppendUnistrHex4(body, b0);
+			} else {
+				body.push_back(static_cast<char>(b0));
+			}
+			if (body.size() > kMaxOracleVarcharLiteralBytes) {
+				return false;
+			}
+			i += 1;
+			continue;
+		}
+		uint32_t cp = 0;
+		size_t seq_len = 0;
+		if ((b0 & 0xE0) == 0xC0) {
+			seq_len = 2;
+			cp = b0 & 0x1F;
+		} else if ((b0 & 0xF0) == 0xE0) {
+			seq_len = 3;
+			cp = b0 & 0x0F;
+		} else if ((b0 & 0xF8) == 0xF0) {
+			seq_len = 4;
+			cp = b0 & 0x07;
+		} else {
+			return false;
+		}
+		if (i + seq_len > value.size()) {
+			return false;
+		}
+		for (size_t k = 1; k < seq_len; k++) {
+			auto bk = static_cast<unsigned char>(value[i + k]);
+			if ((bk & 0xC0) != 0x80) {
+				return false;
+			}
+			cp = (cp << 6) | (bk & 0x3F);
+		}
+		if ((seq_len == 2 && cp < 0x80) || (seq_len == 3 && cp < 0x800) || (seq_len == 4 && cp < 0x10000) ||
+		    cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF)) {
+			return false;
+		}
+		if (cp <= 0xFFFF) {
+			AppendUnistrHex4(body, cp);
+		} else {
+			uint32_t adjusted = cp - 0x10000;
+			AppendUnistrHex4(body, 0xD800 | (adjusted >> 10));
+			AppendUnistrHex4(body, 0xDC00 | (adjusted & 0x3FF));
+		}
+		if (body.size() > kMaxOracleVarcharLiteralBytes) {
+			return false;
+		}
+		i += seq_len;
+	}
+	out_sql = "UNISTR('" + body + "')";
+	return true;
+}
+
+bool ConstantToSQL(const Expression &expr, string &out_sql, const string &oracle_type_name = "") {
 	if (expr.GetExpressionType() != ExpressionType::VALUE_CONSTANT) {
 		return false;
 	}
@@ -45,8 +155,7 @@ static bool ConstantToSQL(const Expression &expr, string &out_sql, const string 
 		if (str_val.empty()) {
 			return false;
 		}
-		out_sql = OracleQuoteStringLiteral(str_val);
-		return true;
+		return TryQuoteOracleStringLiteral(str_val, IsNationalCharOracleType(oracle_type_name), out_sql);
 	}
 	case LogicalTypeId::DATE: {
 		auto date = DateValue::Get(val);
@@ -115,7 +224,7 @@ static bool ConstantToSQL(const Expression &expr, string &out_sql, const string 
 	}
 }
 
-static bool StringConstantValue(const Expression &expr, string &out_value) {
+bool StringConstantValue(const Expression &expr, string &out_value) {
 	if (expr.GetExpressionType() != ExpressionType::VALUE_CONSTANT) {
 		return false;
 	}
@@ -128,7 +237,7 @@ static bool StringConstantValue(const Expression &expr, string &out_value) {
 	return true;
 }
 
-static string EscapeOracleLikePattern(const string &pattern) {
+string EscapeOracleLikePattern(const string &pattern) {
 	string escaped;
 	escaped.reserve(pattern.size());
 	for (auto c : pattern) {
@@ -140,7 +249,7 @@ static string EscapeOracleLikePattern(const string &pattern) {
 	return escaped;
 }
 
-static idx_t ResolveBoundRefColumnIndex(idx_t ref_idx, const vector<ColumnIndex> &column_ids) {
+idx_t ResolveBoundRefColumnIndex(idx_t ref_idx, const vector<ColumnIndex> &column_ids) {
 	if (ref_idx < column_ids.size()) {
 		auto &column_id = column_ids[ref_idx];
 		if (column_id.HasPrimaryIndex()) {
@@ -150,12 +259,12 @@ static idx_t ResolveBoundRefColumnIndex(idx_t ref_idx, const vector<ColumnIndex>
 	return ref_idx;
 }
 
-static bool IsColumnRef(const Expression *expr) {
+bool IsColumnRef(const Expression *expr) {
 	return expr->GetExpressionType() == ExpressionType::BOUND_REF ||
 	       expr->GetExpressionType() == ExpressionType::BOUND_COLUMN_REF;
 }
 
-static idx_t GetColumnIndex(const Expression *expr, const vector<ColumnIndex> &column_ids) {
+idx_t GetColumnIndex(const Expression *expr, const vector<ColumnIndex> &column_ids) {
 	if (expr->GetExpressionType() == ExpressionType::BOUND_REF) {
 		return ResolveBoundRefColumnIndex(expr->Cast<BoundReferenceExpression>().Index(), column_ids);
 	}
@@ -165,18 +274,17 @@ static idx_t GetColumnIndex(const Expression *expr, const vector<ColumnIndex> &c
 	return DConstants::INVALID_INDEX;
 }
 
-static bool CanPushdownColumn(idx_t col_idx, const vector<string> &names, const vector<bool> &pushdown_eligible) {
+bool CanPushdownColumn(idx_t col_idx, const vector<string> &names, const vector<bool> &pushdown_eligible) {
 	return col_idx != DConstants::INVALID_INDEX && col_idx < names.size() && col_idx < pushdown_eligible.size() &&
 	       pushdown_eligible[col_idx];
 }
 
-static bool CanPushdownLike(idx_t col_idx, const vector<string> &oracle_type_names) {
+bool CanPushdownLike(idx_t col_idx, const vector<string> &oracle_type_names) {
 	if (col_idx >= oracle_type_names.size()) {
 		return false;
 	}
 	auto oracle_type = StringUtil::Upper(oracle_type_names[col_idx]);
-	return oracle_type == "VARCHAR2" || oracle_type == "NVARCHAR2" || oracle_type == "VARCHAR" ||
-	       oracle_type == "OCI CHARACTER";
+	return oracle_type == "VARCHAR2" || oracle_type == "NVARCHAR2" || oracle_type == "VARCHAR";
 }
 
 struct OraclePushdownPlan {
@@ -216,14 +324,14 @@ struct OraclePushdownPlan {
 	}
 };
 
-static bool TryExtractComparison(Expression &expr, const vector<string> &names, const vector<ColumnIndex> &column_ids,
-                                 const vector<bool> &pushdown_eligible, const vector<string> &oracle_type_names,
-                                 string &out_clause) {
+bool TryExtractComparison(Expression &expr, const vector<string> &names, const vector<ColumnIndex> &column_ids,
+                          const vector<bool> &pushdown_eligible, const vector<string> &oracle_type_names,
+                          string &out_clause) {
 	auto expr_type = expr.GetExpressionType();
 	if (expr_type != ExpressionType::COMPARE_EQUAL && expr_type != ExpressionType::COMPARE_LESSTHAN &&
 	    expr_type != ExpressionType::COMPARE_GREATERTHAN && expr_type != ExpressionType::COMPARE_LESSTHANOREQUALTO &&
 	    expr_type != ExpressionType::COMPARE_GREATERTHANOREQUALTO && expr_type != ExpressionType::COMPARE_NOTEQUAL) {
-		if (getenv("ORACLE_DEBUG")) {
+		if (OracleDebugEnabled()) {
 			fprintf(stderr, "[oracle] TryExtractComparison: not a comparison, type=%d\n", (int)expr_type);
 		}
 		return false;
@@ -234,7 +342,7 @@ static bool TryExtractComparison(Expression &expr, const vector<string> &names, 
 	auto &cmp = expr.Cast<BoundFunctionExpression>();
 	const auto &left = BoundComparisonExpression::Left(cmp);
 	const auto &right = BoundComparisonExpression::Right(cmp);
-	if (getenv("ORACLE_DEBUG")) {
+	if (OracleDebugEnabled()) {
 		fprintf(stderr, "[oracle] TryExtractComparison: left_type=%d, right_type=%d\n", (int)left.GetExpressionType(),
 		        (int)right.GetExpressionType());
 	}
@@ -265,14 +373,14 @@ static bool TryExtractComparison(Expression &expr, const vector<string> &names, 
 			break;
 		}
 	} else {
-		if (getenv("ORACLE_DEBUG")) {
+		if (OracleDebugEnabled()) {
 			fprintf(stderr, "[oracle] TryExtractComparison: no column_ref + VALUE_CONSTANT pattern\n");
 		}
 		return false;
 	}
 
 	if (!CanPushdownColumn(col_idx, names, pushdown_eligible)) {
-		if (getenv("ORACLE_DEBUG")) {
+		if (OracleDebugEnabled()) {
 			fprintf(stderr, "[oracle] TryExtractComparison: col_idx=%lu >= names.size()=%lu\n", (unsigned long)col_idx,
 			        (unsigned long)names.size());
 		}
@@ -281,7 +389,7 @@ static bool TryExtractComparison(Expression &expr, const vector<string> &names, 
 	auto oracle_type = col_idx < oracle_type_names.size() ? oracle_type_names[col_idx] : string();
 	string const_sql;
 	if (!ConstantToSQL(*const_expr, const_sql, oracle_type)) {
-		if (getenv("ORACLE_DEBUG")) {
+		if (OracleDebugEnabled()) {
 			fprintf(stderr, "[oracle] TryExtractComparison: ConstantToSQL failed\n");
 		}
 		return false;
@@ -318,9 +426,9 @@ static bool TryExtractComparison(Expression &expr, const vector<string> &names, 
 	return true;
 }
 
-static bool TryExtractBetween(Expression &expr, const vector<string> &names, const vector<ColumnIndex> &column_ids,
-                              const vector<bool> &pushdown_eligible, const vector<string> &oracle_type_names,
-                              string &out_clause) {
+bool TryExtractBetween(Expression &expr, const vector<string> &names, const vector<ColumnIndex> &column_ids,
+                       const vector<bool> &pushdown_eligible, const vector<string> &oracle_type_names,
+                       string &out_clause) {
 	if (expr.GetExpressionType() != ExpressionType::COMPARE_BETWEEN ||
 	    expr.GetExpressionClass() != ExpressionClass::BOUND_FUNCTION) {
 		return false;
@@ -361,8 +469,8 @@ static bool TryExtractBetween(Expression &expr, const vector<string> &names, con
 	return true;
 }
 
-static bool TryExtractIsNull(Expression &expr, const vector<string> &names, const vector<ColumnIndex> &column_ids,
-                             const vector<bool> &pushdown_eligible, string &out_clause) {
+bool TryExtractIsNull(Expression &expr, const vector<string> &names, const vector<ColumnIndex> &column_ids,
+                      const vector<bool> &pushdown_eligible, string &out_clause) {
 	auto expr_type = expr.GetExpressionType();
 	if (expr_type != ExpressionType::OPERATOR_IS_NULL && expr_type != ExpressionType::OPERATOR_IS_NOT_NULL) {
 		return false;
@@ -388,9 +496,8 @@ static bool TryExtractIsNull(Expression &expr, const vector<string> &names, cons
 	return true;
 }
 
-static bool TryExtractIn(Expression &expr, const vector<string> &names, const vector<ColumnIndex> &column_ids,
-                         const vector<bool> &pushdown_eligible, const vector<string> &oracle_type_names,
-                         string &out_clause) {
+bool TryExtractIn(Expression &expr, const vector<string> &names, const vector<ColumnIndex> &column_ids,
+                  const vector<bool> &pushdown_eligible, const vector<string> &oracle_type_names, string &out_clause) {
 	if (expr.GetExpressionType() != ExpressionType::COMPARE_IN) {
 		return false;
 	}
@@ -421,9 +528,9 @@ static bool TryExtractIn(Expression &expr, const vector<string> &names, const ve
 	return true;
 }
 
-static bool TryExtractLike(Expression &expr, const vector<string> &names, const vector<ColumnIndex> &column_ids,
-                           const vector<bool> &pushdown_eligible, const vector<string> &oracle_type_names,
-                           string &out_clause) {
+bool TryExtractLike(Expression &expr, const vector<string> &names, const vector<ColumnIndex> &column_ids,
+                    const vector<bool> &pushdown_eligible, const vector<string> &oracle_type_names,
+                    string &out_clause) {
 	if (expr.GetExpressionClass() != ExpressionClass::BOUND_FUNCTION) {
 		return false;
 	}
@@ -441,9 +548,12 @@ static bool TryExtractLike(Expression &expr, const vector<string> &names, const 
 		return false;
 	}
 
+	auto oracle_type = col_idx < oracle_type_names.size() ? oracle_type_names[col_idx] : string();
+	const bool is_national = IsNationalCharOracleType(oracle_type);
+
 	if (function_name == "~~" && children.size() == 2) {
 		string pattern_sql;
-		if (!ConstantToSQL(*children[1], pattern_sql) || pattern_sql == "NULL") {
+		if (!ConstantToSQL(*children[1], pattern_sql, oracle_type) || pattern_sql == "NULL") {
 			return false;
 		}
 		out_clause = StringUtil::Format("%s LIKE %s", ColumnRefSQL(names[col_idx]).c_str(), pattern_sql.c_str());
@@ -453,12 +563,16 @@ static bool TryExtractLike(Expression &expr, const vector<string> &names, const 
 	if (function_name == "like_escape" && children.size() == 3) {
 		string pattern_sql;
 		string escape_value;
-		if (!ConstantToSQL(*children[1], pattern_sql) || !StringConstantValue(*children[2], escape_value) ||
-		    pattern_sql == "NULL" || escape_value.size() != 1) {
+		if (!ConstantToSQL(*children[1], pattern_sql, oracle_type) ||
+		    !StringConstantValue(*children[2], escape_value) || pattern_sql == "NULL" || escape_value.size() != 1) {
+			return false;
+		}
+		string escape_sql;
+		if (!TryQuoteOracleStringLiteral(escape_value, is_national, escape_sql)) {
 			return false;
 		}
 		out_clause = StringUtil::Format("%s LIKE %s ESCAPE %s", ColumnRefSQL(names[col_idx]).c_str(),
-		                                pattern_sql.c_str(), OracleQuoteStringLiteral(escape_value).c_str());
+		                                pattern_sql.c_str(), escape_sql.c_str());
 		return true;
 	}
 
@@ -476,14 +590,21 @@ static bool TryExtractLike(Expression &expr, const vector<string> &names, const 
 		} else {
 			escaped = "%" + escaped + "%";
 		}
-		auto escape_sql = OracleQuoteStringLiteral("\\");
+		string pattern_sql;
+		string escape_sql;
+		if (!TryQuoteOracleStringLiteral(escaped, is_national, pattern_sql) ||
+		    !TryQuoteOracleStringLiteral("\\", is_national, escape_sql)) {
+			return false;
+		}
 		out_clause = StringUtil::Format("%s LIKE %s ESCAPE %s", ColumnRefSQL(names[col_idx]).c_str(),
-		                                OracleQuoteStringLiteral(escaped).c_str(), escape_sql.c_str());
+		                                pattern_sql.c_str(), escape_sql.c_str());
 		return true;
 	}
 
 	return false;
 }
+
+} // namespace
 
 void OraclePushdownComplexFilter(ClientContext &, LogicalGet &get, FunctionData *bind_data_p,
                                  vector<unique_ptr<Expression>> &expressions) {
@@ -493,13 +614,13 @@ void OraclePushdownComplexFilter(ClientContext &, LogicalGet &get, FunctionData 
 	}
 
 	if (HasDuplicateColumnNames(bind.original_names) || HasDuplicateColumnNames(bind.column_names)) {
-		if (bind.settings.debug_show_queries || getenv("ORACLE_DEBUG")) {
+		if (bind.settings.debug_show_queries || OracleDebugEnabled()) {
 			fprintf(stderr, "[oracle] pushdown: duplicate column names; leaving filters/projection to DuckDB\n");
 		}
 		return;
 	}
 
-	if (bind.settings.debug_show_queries || getenv("ORACLE_DEBUG")) {
+	if (bind.settings.debug_show_queries || OracleDebugEnabled()) {
 		fprintf(stderr, "[oracle] pushdown: expressions=%lu, column_names=%lu\n", (unsigned long)expressions.size(),
 		        (unsigned long)bind.column_names.size());
 		for (idx_t i = 0; i < bind.column_names.size(); i++) {
@@ -521,13 +642,13 @@ void OraclePushdownComplexFilter(ClientContext &, LogicalGet &get, FunctionData 
 		                 clause) ||
 		    TryExtractLike(*expr, bind.column_names, get.GetColumnIds(), bind.pushdown_eligible, bind.oracle_type_names,
 		                   clause)) {
-			if (bind.settings.debug_show_queries || getenv("ORACLE_DEBUG")) {
+			if (bind.settings.debug_show_queries || OracleDebugEnabled()) {
 				fprintf(stderr, "[oracle] pushdown: extracted clause: %s\n", clause.c_str());
 			}
 			plan.clauses.push_back(std::move(clause));
 			continue;
 		}
-		if (bind.settings.debug_show_queries || getenv("ORACLE_DEBUG")) {
+		if (bind.settings.debug_show_queries || OracleDebugEnabled()) {
 			fprintf(stderr, "[oracle] pushdown: could not extract expression type=%d\n",
 			        (int)expr->GetExpressionType());
 		}

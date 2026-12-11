@@ -1,8 +1,10 @@
 #pragma once
 
 #include "duckdb/common/exception.hpp"
+#include "duckdb/common/unordered_set.hpp"
 #include "oracle_oci_api.hpp"
 #include <cstdlib>
+#include <limits>
 #include <memory>
 #include <string>
 
@@ -23,6 +25,14 @@ inline int UnsetOracleEnvVar(const char *name) {
 #else
 	return unsetenv(name);
 #endif
+}
+
+inline bool OracleDebugEnabled() noexcept {
+	static const bool enabled = []() noexcept {
+		const char *val = std::getenv("ORACLE_DEBUG");
+		return val != nullptr && val[0] != '\0';
+	}();
+	return enabled;
 }
 
 inline std::string RedactOracleConnectionString(const std::string &conn_str) {
@@ -75,6 +85,19 @@ struct OCIDescriptorFreeDeleter {
 template <class T>
 using OCIDescriptorPtr = std::unique_ptr<T, OCIDescriptorFreeDeleter>;
 
+struct OCIStmtReleaseDeleter {
+	OCIError *errhp = nullptr;
+	ub4 release_mode = OCI_DEFAULT;
+
+	void operator()(OCIStmt *stmt) const noexcept {
+		if (stmt && errhp) {
+			(void)OCIStmtRelease(stmt, errhp, nullptr, 0, release_mode);
+		}
+	}
+};
+
+using OCIStmtPtr = std::unique_ptr<OCIStmt, OCIStmtReleaseDeleter>;
+
 inline bool OCIErrorCodeMatches(OCIError *errhp, sb4 expected_errcode) {
 	if (!errhp) {
 		return false;
@@ -115,27 +138,27 @@ inline void CheckOCIOptionalAttributeORA24315(sword status, OCIError *errhp, con
 	CheckOCIError(status, errhp, msg);
 }
 
-inline OCIHandlePtr<OCIStmt> AllocateOCIStatement(OCIEnv *envhp, OCIError *errhp, const std::string &msg) {
+inline OCIStmtPtr PrepareOCIStatement(OCISvcCtx *svchp, OCIError *errhp, const std::string &sql, const std::string &msg,
+                                      ub4 release_mode = OCI_DEFAULT) {
+	if (sql.size() > static_cast<size_t>(std::numeric_limits<ub4>::max())) {
+		throw IOException("%s: SQL statement exceeds maximum OCI length", msg);
+	}
 	OCIStmt *stmt = nullptr;
-	CheckOCIError(OCIHandleAlloc(envhp, reinterpret_cast<dvoid **>(&stmt), OCI_HTYPE_STMT, 0, nullptr), errhp, msg);
-	return OCIHandlePtr<OCIStmt>(stmt, OCIHandleFreeDeleter {OCI_HTYPE_STMT});
-}
-
-inline std::shared_ptr<OCIStmt> AllocateSharedOCIStatement(OCIEnv *envhp, OCIError *errhp, const std::string &msg) {
-	auto stmt = AllocateOCIStatement(envhp, errhp, msg);
-	return std::shared_ptr<OCIStmt>(stmt.release(), [](OCIStmt *ptr) {
-		if (ptr) {
-			OCIHandleFree(ptr, OCI_HTYPE_STMT);
-		}
-	});
+	CheckOCIError(OCIStmtPrepare2(svchp, &stmt, errhp, reinterpret_cast<const OraText *>(sql.c_str()),
+	                              static_cast<ub4>(sql.size()), nullptr, 0, OCI_NTV_SYNTAX, OCI_DEFAULT),
+	              errhp, msg);
+	return OCIStmtPtr(stmt, OCIStmtReleaseDeleter {errhp, release_mode});
 }
 
 inline bool HasDuplicateColumnNames(const vector<string> &names) {
-	for (idx_t i = 0; i < names.size(); i++) {
-		for (idx_t j = i + 1; j < names.size(); j++) {
-			if (names[i] == names[j]) {
-				return true;
-			}
+	if (names.size() < 2) {
+		return false;
+	}
+	unordered_set<string> seen;
+	seen.reserve(names.size());
+	for (const auto &name : names) {
+		if (!seen.insert(name).second) {
+			return true;
 		}
 	}
 	return false;

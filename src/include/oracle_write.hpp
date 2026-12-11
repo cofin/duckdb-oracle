@@ -25,6 +25,7 @@ struct OracleWriteBindData {
 	// Oracle metadata for smart binding
 	vector<string> oracle_types; // e.g., "NUMBER", "BLOB", "SDO_GEOMETRY"
 	vector<ub2> bind_types;      // OCI bind type (e.g., SQLT_INT)
+	vector<ub1> charset_forms;   // OCI charset form (SQLCS_IMPLICIT or SQLCS_NCHAR)
 };
 
 struct OracleWriteColumnBuffer {
@@ -38,7 +39,8 @@ struct OracleWriteColumnBuffer {
 
 class OracleWriteGlobalState {
 public:
-	OracleWriteGlobalState(std::shared_ptr<OracleConnectionHandle> conn, const string &query, idx_t max_batch_size);
+	OracleWriteGlobalState(std::shared_ptr<OracleConnectionHandle> conn, const string &query, idx_t max_batch_size,
+	                       idx_t call_timeout_ms = DEFAULT_ORACLE_CALL_TIMEOUT_MS);
 	~OracleWriteGlobalState();
 
 	void MarkUncommittedWork() {
@@ -53,15 +55,16 @@ public:
 	}
 	void RollbackUncommitted() noexcept;
 	void Sink(DataChunk &chunk, const vector<string> &column_names, const vector<string> &oracle_types,
-	          const vector<ub2> &bind_types);
+	          const vector<ub2> &bind_types, const vector<ub1> &charset_forms);
 
+	// Keep connection declared before stmthp so OCIStmtRelease runs while ctx->errhp and ctx->svchp are alive.
 	std::shared_ptr<OracleConnectionHandle> connection;
-	OCIHandlePtr<OCIStmt> stmthp;
+	OCIStmtPtr stmthp;
 
 private:
 	void BindColumn(Vector &col, const UnifiedVectorFormat &format, idx_t col_idx, idx_t offset, idx_t count,
-	                const string &column_name, const string &oracle_type, ub2 bind_type,
-	                const vector<string> &col_strings, bool use_direct_string_slice);
+	                const string &column_name, ub2 bind_type, const vector<string> &col_strings,
+	                bool use_direct_string_slice);
 	void ExecuteBatch(idx_t count);
 
 	std::mutex sink_lock;

@@ -1,19 +1,20 @@
 #include "oracle_type_registry.hpp"
 #include "duckdb/common/exception.hpp"
+#include "duckdb/common/limits.hpp"
 #include "duckdb/common/string_util.hpp"
 
 namespace duckdb {
 
 namespace {
 
-static string NormalizeTypeName(const OracleTypeMetadata &metadata) {
+string NormalizeTypeName(const OracleTypeMetadata &metadata) {
 	auto type = metadata.oracle_data_type.empty() ? metadata.type_name : metadata.oracle_data_type;
 	type = StringUtil::Upper(type);
 	StringUtil::Trim(type);
 	return type;
 }
 
-static bool IsObjectTypeOwner(const OracleTypeMetadata &metadata) {
+bool IsObjectTypeOwner(const OracleTypeMetadata &metadata) {
 	if (metadata.type_owner.empty()) {
 		return false;
 	}
@@ -21,7 +22,7 @@ static bool IsObjectTypeOwner(const OracleTypeMetadata &metadata) {
 	return owner != "SYS" && owner != "MDSYS";
 }
 
-static LogicalType NumberLogicalType(const OracleTypeMetadata &metadata, const OracleSettings &settings) {
+LogicalType NumberLogicalType(const OracleTypeMetadata &metadata, const OracleSettings &settings) {
 	const auto scale = metadata.scale;
 	if (!metadata.has_precision) {
 		if (metadata.has_scale && scale >= 0 && scale <= 38) {
@@ -47,7 +48,7 @@ static LogicalType NumberLogicalType(const OracleTypeMetadata &metadata, const O
 	return LogicalType::DECIMAL(static_cast<uint8_t>(precision), static_cast<uint8_t>(scale));
 }
 
-static ub2 BindTypeForDuckDBType(const LogicalType &type) {
+ub2 BindTypeForDuckDBType(const LogicalType &type) {
 	switch (type.id()) {
 	case LogicalTypeId::TINYINT:
 	case LogicalTypeId::SMALLINT:
@@ -69,8 +70,7 @@ static ub2 BindTypeForDuckDBType(const LogicalType &type) {
 	}
 }
 
-static OracleTypeDecision Unsupported(OracleTypeCategory category, const string &normalized_type,
-                                      const string &reason) {
+OracleTypeDecision Unsupported(OracleTypeCategory category, const string &normalized_type, const string &reason) {
 	OracleTypeDecision decision;
 	decision.category = category;
 	decision.normalized_type = normalized_type;
@@ -81,9 +81,8 @@ static OracleTypeDecision Unsupported(OracleTypeCategory category, const string 
 	return decision;
 }
 
-static OracleTypeDecision Supported(OracleTypeCategory category, const string &normalized_type,
-                                    const LogicalType &duckdb_type, bool needs_server_conversion,
-                                    bool pushdown_eligible) {
+OracleTypeDecision Supported(OracleTypeCategory category, const string &normalized_type, const LogicalType &duckdb_type,
+                             bool needs_server_conversion, bool pushdown_eligible, ub1 charset_form = SQLCS_IMPLICIT) {
 	OracleTypeDecision decision;
 	decision.category = category;
 	decision.normalized_type = normalized_type;
@@ -92,12 +91,19 @@ static OracleTypeDecision Supported(OracleTypeCategory category, const string &n
 	decision.needs_server_conversion = needs_server_conversion;
 	decision.pushdown_eligible = pushdown_eligible;
 	decision.write_bind_type = BindTypeForDuckDBType(duckdb_type);
+	decision.charset_form = charset_form;
 	return decision;
 }
 
-static bool IsCharType(const string &type) {
+bool IsCharType(const string &type) {
 	return type == "CHAR" || type == "NCHAR" || type == "VARCHAR2" || type == "NVARCHAR2" || type == "VARCHAR" ||
-	       type == "NATIONAL CHARACTER" || type == "NATIONAL CHAR" || type == "CHARACTER";
+	       type == "NATIONAL CHARACTER" || type == "NATIONAL CHAR" || type == "NATIONAL CHAR VARYING" ||
+	       type == "NATIONAL CHARACTER VARYING" || type == "CHARACTER";
+}
+
+bool IsNationalCharType(const string &type) {
+	return type == "NCHAR" || type == "NVARCHAR2" || type == "NCLOB" || type == "NATIONAL CHAR" ||
+	       type == "NATIONAL CHARACTER" || type == "NATIONAL CHAR VARYING" || type == "NATIONAL CHARACTER VARYING";
 }
 
 static bool IsTimestampType(const string &type) {
@@ -200,7 +206,9 @@ OracleTypeDecision OracleTypeRegistry::ResolveMetadata(const OracleTypeMetadata 
 		return Supported(OracleTypeCategory::LOB_BLOB, type, LogicalType::BLOB, false, false);
 	}
 	if (type == "CLOB" || type == "NCLOB") {
-		return Supported(OracleTypeCategory::LOB_CLOB, type, LogicalType::VARCHAR, false, false);
+		const ub1 charset_form =
+		    (type == "NCLOB" || metadata.charset_form == SQLCS_NCHAR) ? SQLCS_NCHAR : SQLCS_IMPLICIT;
+		return Supported(OracleTypeCategory::LOB_CLOB, type, LogicalType::VARCHAR, false, false, charset_form);
 	}
 	if (type == "RAW" || StringUtil::StartsWith(type, "RAW(")) {
 		return Supported(OracleTypeCategory::RAW, type, LogicalType::BLOB, false, false);
@@ -241,9 +249,14 @@ OracleTypeDecision OracleTypeRegistry::ResolveMetadata(const OracleTypeMetadata 
 		return Supported(OracleTypeCategory::INTERVAL, type, LogicalType::VARCHAR, false, false);
 	}
 	if (IsCharType(type)) {
-		bool pushdown_eligible = (type != "CHAR" && type != "NCHAR" && type != "NATIONAL CHAR" &&
-		                          type != "NATIONAL CHARACTER" && type != "CHARACTER");
-		return Supported(OracleTypeCategory::STANDARD, type, LogicalType::VARCHAR, false, pushdown_eligible);
+		const bool pushdown_eligible = (type != "CHAR" && type != "NCHAR" && type != "NATIONAL CHAR" &&
+		                                type != "NATIONAL CHARACTER" && type != "CHARACTER");
+		const ub1 charset_form =
+		    (IsNationalCharType(type) || metadata.charset_form == SQLCS_NCHAR) ? SQLCS_NCHAR : SQLCS_IMPLICIT;
+		const string normalized =
+		    (type == "NATIONAL CHAR VARYING" || type == "NATIONAL CHARACTER VARYING") ? "NVARCHAR2" : type;
+		return Supported(OracleTypeCategory::STANDARD, normalized, LogicalType::VARCHAR, false, pushdown_eligible,
+		                 charset_form);
 	}
 	if (IsObjectTypeOwner(metadata)) {
 		return Unsupported(OracleTypeCategory::OBJECT, type, "Oracle object/user-defined types are not supported");
@@ -256,13 +269,17 @@ OracleTypeDecision OracleTypeRegistry::ResolveOciDescribe(const OracleTypeMetada
 	if (!metadata.has_oci_type) {
 		return ResolveMetadata(metadata, settings);
 	}
+	const bool is_nchar = (metadata.charset_form == SQLCS_NCHAR);
+	const ub1 csform = is_nchar ? SQLCS_NCHAR : SQLCS_IMPLICIT;
 	switch (metadata.oci_type) {
 	case SQLT_AFC:
-		return Supported(OracleTypeCategory::STANDARD, "CHAR", LogicalType::VARCHAR, false, false);
+		return Supported(OracleTypeCategory::STANDARD, is_nchar ? "NCHAR" : "CHAR", LogicalType::VARCHAR, false, false,
+		                 csform);
 	case SQLT_CHR:
 	case SQLT_VCS:
 	case SQLT_AVC:
-		return Supported(OracleTypeCategory::STANDARD, "VARCHAR2", LogicalType::VARCHAR, false, true);
+		return Supported(OracleTypeCategory::STANDARD, is_nchar ? "NVARCHAR2" : "VARCHAR2", LogicalType::VARCHAR, false,
+		                 true, csform);
 	case SQLT_NUM:
 	case SQLT_VNU: {
 		if (metadata.has_precision && metadata.has_scale && metadata.scale == -127) {
@@ -296,7 +313,8 @@ OracleTypeDecision OracleTypeRegistry::ResolveOciDescribe(const OracleTypeMetada
 	case SQLT_INTERVAL_DS:
 		return Supported(OracleTypeCategory::INTERVAL, "OCI INTERVAL", LogicalType::VARCHAR, false, false);
 	case SQLT_CLOB:
-		return Supported(OracleTypeCategory::LOB_CLOB, "OCI CLOB", LogicalType::VARCHAR, false, false);
+		return Supported(OracleTypeCategory::LOB_CLOB, is_nchar ? "OCI NCLOB" : "OCI CLOB", LogicalType::VARCHAR, false,
+		                 false, csform);
 	case SQLT_BLOB:
 	case SQLT_BIN:
 		return Supported(OracleTypeCategory::LOB_BLOB, "OCI BLOB", LogicalType::BLOB, false, false);
@@ -362,6 +380,40 @@ OracleTypeDecision OracleTypeRegistry::ResolveWrite(const OracleTypeMetadata &me
 void OracleTypeRegistry::ValidateSupported(const OracleTypeDecision &decision, const OracleTypeMetadata &metadata) {
 	if (!decision.supported) {
 		throw InvalidInputException("%s", decision.UnsupportedError(metadata).c_str());
+	}
+}
+
+ub4 ComputeOracleFetchBufferSize(OracleTypeCategory category, bool requires_query_rewrite, idx_t data_length,
+                                 idx_t char_length) {
+	constexpr idx_t MAX_FETCH_BYTES = NumericLimits<ub2>::Maximum();
+	constexpr idx_t SCALAR_FLOOR_BYTES = 64;
+	constexpr idx_t DEFAULT_STRING_FALLBACK_BYTES = 4000;
+
+	if (requires_query_rewrite || IsLargeOracleCategory(category)) {
+		return static_cast<ub4>(MAX_FETCH_BYTES);
+	}
+	switch (category) {
+	case OracleTypeCategory::NUMERIC:
+	case OracleTypeCategory::FLOATING:
+	case OracleTypeCategory::TEMPORAL:
+	case OracleTypeCategory::TIMESTAMP_TZ:
+	case OracleTypeCategory::TIMESTAMP_LTZ:
+	case OracleTypeCategory::INTERVAL:
+		return static_cast<ub4>(SCALAR_FLOOR_BYTES);
+	case OracleTypeCategory::RAW:
+	case OracleTypeCategory::ROW_ID:
+		return static_cast<ub4>(MinValue<idx_t>(MaxValue<idx_t>(data_length, SCALAR_FLOOR_BYTES), MAX_FETCH_BYTES));
+	case OracleTypeCategory::STANDARD: {
+		auto scale4 = [](idx_t value) -> idx_t {
+			return value >= (MAX_FETCH_BYTES / 4) + 1 ? MAX_FETCH_BYTES : (value * 4);
+		};
+		const idx_t raw = char_length > 0 ? MaxValue<idx_t>(scale4(char_length), data_length)
+		                                  : (data_length > 0 ? scale4(data_length) : DEFAULT_STRING_FALLBACK_BYTES);
+		return static_cast<ub4>(MinValue<idx_t>(MaxValue<idx_t>(raw, SCALAR_FLOOR_BYTES), MAX_FETCH_BYTES));
+	}
+	default:
+		return static_cast<ub4>(
+		    MinValue<idx_t>(MaxValue<idx_t>(data_length, DEFAULT_STRING_FALLBACK_BYTES), MAX_FETCH_BYTES));
 	}
 }
 

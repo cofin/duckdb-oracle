@@ -20,7 +20,7 @@ namespace duckdb {
 namespace {
 
 struct OCIFunctionTable {
-	decltype(&::duckdb::OCIEnvCreate) pOCIEnvCreate = nullptr;
+	decltype(&::duckdb::OCIEnvNlsCreate) pOCIEnvNlsCreate = nullptr;
 	decltype(&::duckdb::OCIHandleAlloc) pOCIHandleAlloc = nullptr;
 	decltype(&::duckdb::OCIHandleFree) pOCIHandleFree = nullptr;
 	decltype(&::duckdb::OCIDescriptorFree) pOCIDescriptorFree = nullptr;
@@ -31,7 +31,8 @@ struct OCIFunctionTable {
 	decltype(&::duckdb::OCISessionBegin) pOCISessionBegin = nullptr;
 	decltype(&::duckdb::OCISessionEnd) pOCISessionEnd = nullptr;
 	decltype(&::duckdb::OCIPing) pOCIPing = nullptr;
-	decltype(&::duckdb::OCIStmtPrepare) pOCIStmtPrepare = nullptr;
+	decltype(&::duckdb::OCIStmtPrepare2) pOCIStmtPrepare2 = nullptr;
+	decltype(&::duckdb::OCIStmtRelease) pOCIStmtRelease = nullptr;
 	decltype(&::duckdb::OCIStmtExecute) pOCIStmtExecute = nullptr;
 	decltype(&::duckdb::OCIStmtFetch2) pOCIStmtFetch2 = nullptr;
 	decltype(&::duckdb::OCIParamGet) pOCIParamGet = nullptr;
@@ -165,7 +166,7 @@ void EnsureOCILoaded() {
 	}
 
 	OCIFunctionTable resolved;
-	resolved.pOCIEnvCreate = ResolveOCISymbol<decltype(resolved.pOCIEnvCreate)>(handle, "OCIEnvCreate");
+	resolved.pOCIEnvNlsCreate = ResolveOCISymbol<decltype(resolved.pOCIEnvNlsCreate)>(handle, "OCIEnvNlsCreate");
 	resolved.pOCIHandleAlloc = ResolveOCISymbol<decltype(resolved.pOCIHandleAlloc)>(handle, "OCIHandleAlloc");
 	resolved.pOCIHandleFree = ResolveOCISymbol<decltype(resolved.pOCIHandleFree)>(handle, "OCIHandleFree");
 	resolved.pOCIDescriptorFree = ResolveOCISymbol<decltype(resolved.pOCIDescriptorFree)>(handle, "OCIDescriptorFree");
@@ -176,7 +177,8 @@ void EnsureOCILoaded() {
 	resolved.pOCISessionBegin = ResolveOCISymbol<decltype(resolved.pOCISessionBegin)>(handle, "OCISessionBegin");
 	resolved.pOCISessionEnd = ResolveOCISymbol<decltype(resolved.pOCISessionEnd)>(handle, "OCISessionEnd");
 	resolved.pOCIPing = ResolveOCISymbol<decltype(resolved.pOCIPing)>(handle, "OCIPing");
-	resolved.pOCIStmtPrepare = ResolveOCISymbol<decltype(resolved.pOCIStmtPrepare)>(handle, "OCIStmtPrepare");
+	resolved.pOCIStmtPrepare2 = ResolveOCISymbol<decltype(resolved.pOCIStmtPrepare2)>(handle, "OCIStmtPrepare2");
+	resolved.pOCIStmtRelease = ResolveOCISymbol<decltype(resolved.pOCIStmtRelease)>(handle, "OCIStmtRelease");
 	resolved.pOCIStmtExecute = ResolveOCISymbol<decltype(resolved.pOCIStmtExecute)>(handle, "OCIStmtExecute");
 	resolved.pOCIStmtFetch2 = ResolveOCISymbol<decltype(resolved.pOCIStmtFetch2)>(handle, "OCIStmtFetch2");
 	resolved.pOCIParamGet = ResolveOCISymbol<decltype(resolved.pOCIParamGet)>(handle, "OCIParamGet");
@@ -195,11 +197,13 @@ void EnsureOCILoaded() {
 	g_oci_loaded.store(true, std::memory_order_release);
 }
 
-sword OCIEnvCreate(OCIEnv **envp, ub4 mode, dvoid *ctxp, dvoid *(*malocfp)(dvoid *ctxp, size_t size),
-                   dvoid *(*ralocfp)(dvoid *ctxp, dvoid *memptr, size_t newsize),
-                   void (*mfreefp)(dvoid *ctxp, dvoid *memptr), size_t xtramem_sz, dvoid **usrmempp) {
+sword OCIEnvNlsCreate(OCIEnv **envhpp, ub4 mode, dvoid *ctxp, dvoid *(*malocfp)(dvoid *ctxp, size_t size),
+                      dvoid *(*ralocfp)(dvoid *ctxp, dvoid *memptr, size_t newsize),
+                      void (*mfreefp)(dvoid *ctxp, dvoid *memptr), size_t xtramemsz, dvoid **usrmempp, ub2 charset,
+                      ub2 ncharset) {
 	EnsureOCILoaded();
-	return g_oci.pOCIEnvCreate(envp, mode, ctxp, malocfp, ralocfp, mfreefp, xtramem_sz, usrmempp);
+	return g_oci.pOCIEnvNlsCreate(envhpp, mode, ctxp, malocfp, ralocfp, mfreefp, xtramemsz, usrmempp, charset,
+	                              ncharset);
 }
 
 sword OCIHandleAlloc(const dvoid *parenth, dvoid **hndlpp, const ub4 type, const size_t xtramem_sz, dvoid **usrmempp) {
@@ -260,9 +264,17 @@ sword OCIPing(OCISvcCtx *svchp, OCIError *errhp, ub4 mode) {
 	return g_oci.pOCIPing(svchp, errhp, mode);
 }
 
-sword OCIStmtPrepare(OCIStmt *stmtp, OCIError *errhp, const OraText *stmt, ub4 stmt_len, ub4 language, ub4 mode) {
+sword OCIStmtPrepare2(OCISvcCtx *svchp, OCIStmt **stmthp, OCIError *errhp, const OraText *stmttext, ub4 stmt_len,
+                      const OraText *key, ub4 keylen, ub4 language, ub4 mode) {
 	EnsureOCILoaded();
-	return g_oci.pOCIStmtPrepare(stmtp, errhp, stmt, stmt_len, language, mode);
+	return g_oci.pOCIStmtPrepare2(svchp, stmthp, errhp, stmttext, stmt_len, key, keylen, language, mode);
+}
+
+sword OCIStmtRelease(OCIStmt *stmthp, OCIError *errhp, const OraText *key, ub4 keylen, ub4 mode) {
+	if (!IsOCILoaded()) {
+		return OCI_SUCCESS;
+	}
+	return g_oci.pOCIStmtRelease(stmthp, errhp, key, keylen, mode);
 }
 
 sword OCIStmtExecute(OCISvcCtx *svchp, OCIStmt *stmtp, OCIError *errhp, ub4 iters, ub4 rowoff, const void *snap_in,

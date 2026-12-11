@@ -15,7 +15,9 @@
 
 namespace duckdb {
 
-static string TryGetParamStringAttr(OCIParam *param, OCIError *errhp, ub4 attr) {
+namespace {
+
+string TryGetParamStringAttr(OCIParam *param, OCIError *errhp, ub4 attr) {
 	OraText *text = nullptr;
 	ub4 text_len = 0;
 	auto status = OCIAttrGet(param, OCI_DTYPE_PARAM, reinterpret_cast<dvoid *>(&text), &text_len, attr, errhp);
@@ -25,7 +27,7 @@ static string TryGetParamStringAttr(OCIParam *param, OCIError *errhp, ub4 attr) 
 	return string(reinterpret_cast<char *>(text), text_len);
 }
 
-static vector<string> SplitTopLevelSelectExpressions(const string &select_list_sql) {
+vector<string> SplitTopLevelSelectExpressions(const string &select_list_sql) {
 	vector<string> result;
 	if (select_list_sql.empty()) {
 		return result;
@@ -61,108 +63,77 @@ static vector<string> SplitTopLevelSelectExpressions(const string &select_list_s
 	return result;
 }
 
-OracleBindData::OracleBindData() {
-}
-
-unique_ptr<FunctionData> OracleBindData::Copy() const {
-	auto copy = make_uniq<OracleBindData>();
-	copy->connection_string = connection_string;
-	copy->wallet_path = wallet_path;
-	copy->base_query = base_query;
-	copy->query = query;
-	copy->direct_from_sql = direct_from_sql;
-	copy->direct_select_list_sql = direct_select_list_sql;
-	copy->oci_types = oci_types;
-	copy->oci_sizes = oci_sizes;
-	copy->oracle_type_names = oracle_type_names;
-	copy->pushdown_eligible = pushdown_eligible;
-	copy->pushdown_clauses = pushdown_clauses;
-	copy->column_names = column_names;
-	copy->original_types = original_types;
-	copy->original_names = original_names;
-	copy->converted_select_exprs = converted_select_exprs;
-	copy->settings = settings;
-	copy->table_entry = table_entry;
-	copy->estimated_rows = estimated_rows;
-	return copy;
-}
-
-bool OracleBindData::Equals(const FunctionData &other) const {
-	const auto &other_bind_data = other.Cast<OracleBindData>();
-	return query == other_bind_data.query && connection_string == other_bind_data.connection_string &&
-	       wallet_path == other_bind_data.wallet_path;
-}
-
-BindInfo OracleGetBindInfo(TableFunctionGetBindInfoInput &input) {
-	if (input.bind_data) {
-		auto &oracle_bind = input.bind_data->Cast<OracleBindData>();
-		if (oracle_bind.table_entry) {
-			return BindInfo(ScanType::TABLE);
+vector<idx_t> BuildOutputColumnMapping(const vector<idx_t> &column_ids, const vector<idx_t> &projection_ids,
+                                       idx_t projected_column_count) {
+	vector<idx_t> mapping;
+	if (!projection_ids.empty()) {
+		mapping.reserve(projection_ids.size());
+		for (auto projection_id : projection_ids) {
+			if (projection_id < column_ids.size()) {
+				mapping.push_back(column_ids[projection_id]);
+			} else {
+				mapping.push_back(projection_id);
+			}
 		}
+		return mapping;
 	}
-	return BindInfo(ScanType::EXTERNAL);
+	if (!column_ids.empty()) {
+		mapping.reserve(column_ids.size());
+		for (auto column_id : column_ids) {
+			mapping.push_back(column_id);
+		}
+		return mapping;
+	}
+	mapping.reserve(projected_column_count);
+	for (idx_t i = 0; i < projected_column_count; i++) {
+		mapping.push_back(i);
+	}
+	return mapping;
 }
 
-optional_ptr<TableCatalogEntry> OracleGetTableEntry(optional_ptr<const FunctionData> bind_data) {
-	if (bind_data) {
-		auto &oracle_bind = bind_data->Cast<OracleBindData>();
-		return oracle_bind.table_entry;
-	}
-	return nullptr;
+void ApplyScanStatementAttributes(OCIStmt *stmt, OCIError *errhp, const OracleSettings &settings) {
+	ub4 call_timeout_ms = static_cast<ub4>(OracleEffectiveCallTimeoutMs(settings));
+	CheckOCIOptionalAttributeORA24315(
+	    OCIAttrSet(stmt, OCI_HTYPE_STMT, &call_timeout_ms, 0, OCI_ATTR_CALL_TIMEOUT, errhp), errhp,
+	    "Failed to set OCI statement call timeout");
+
+	ub4 prefetch_rows = static_cast<ub4>(OracleEffectivePrefetchRows(settings));
+	CheckOCIError(OCIAttrSet(stmt, OCI_HTYPE_STMT, &prefetch_rows, 0, OCI_ATTR_PREFETCH_ROWS, errhp), errhp,
+	              "Failed to set OCI prefetch rows");
+
+	ub4 prefetch_mem = static_cast<ub4>(OracleEffectivePrefetchMemory(settings));
+	CheckOCIError(OCIAttrSet(stmt, OCI_HTYPE_STMT, &prefetch_mem, 0, OCI_ATTR_PREFETCH_MEMORY, errhp), errhp,
+	              "Failed to set OCI prefetch memory");
 }
 
-unique_ptr<NodeStatistics> OracleCardinality(ClientContext &, const FunctionData *bind_data) {
-	if (bind_data) {
-		const auto &oracle_bind = bind_data->Cast<OracleBindData>();
-		if (oracle_bind.estimated_rows.IsValid() && oracle_bind.estimated_rows.GetIndex() > 0) {
-			return make_uniq<NodeStatistics>(oracle_bind.estimated_rows.GetIndex());
-		}
-	}
-	return nullptr;
-}
+void ApplyNCharDefineAttributes(OCIDefine *define, OCIError *errhp) {
+	ub1 csform = SQLCS_NCHAR;
+	CheckOCIError(OCIAttrSet(define, OCI_HTYPE_DEFINE, &csform, 0, OCI_ATTR_CHARSET_FORM, errhp), errhp,
+	              "Failed to set OCI define charset form");
 
-InsertionOrderPreservingMap<string> OracleToString(TableFunctionToStringInput &input) {
-	InsertionOrderPreservingMap<string> result;
-	if (input.bind_data) {
-		const auto &bind = input.bind_data->Cast<OracleBindData>();
-		if (!bind.direct_from_sql.empty()) {
-			result["Table"] = bind.direct_from_sql;
-		}
-		if (!bind.query.empty()) {
-			result["Query"] = bind.query;
-		}
-	}
-	return result;
+	ub2 csid = OCI_CHARSET_AL32UTF8;
+	CheckOCIError(OCIAttrSet(define, OCI_HTYPE_DEFINE, &csid, 0, OCI_ATTR_CHARSET_ID, errhp), errhp,
+	              "Failed to set OCI define charset ID");
 }
 
 unique_ptr<FunctionData> OracleBindInternal(ClientContext &context, const string &connection_string,
                                             const string &query, vector<LogicalType> &return_types,
-                                            vector<string> &names, OracleBindData *bind_data_ptr,
-                                            OracleCatalogState *state, bool reject_bare_identifier,
-                                            const char *surface) {
-	auto result = bind_data_ptr ? unique_ptr<OracleBindData>(bind_data_ptr) : make_uniq<OracleBindData>();
-	auto resolved = ResolveOracleConnection(context, connection_string, state, reject_bare_identifier, surface);
+                                            vector<string> &names, const char *surface) {
+	auto result = make_uniq<OracleBindData>();
+	auto resolved = ResolveOracleConnection(context, connection_string, nullptr, true, surface);
 	result->connection_string = resolved.connection_string;
 	result->wallet_path = resolved.wallet_path;
 
 	names.clear();
 	return_types.clear();
-	result->column_names.clear();
-	result->oci_types.clear();
-	result->oci_sizes.clear();
-	result->oracle_type_names.clear();
-	result->pushdown_eligible.clear();
-	result->converted_select_exprs.clear();
 	result->base_query = query;
 	result->query = query;
 	result->settings = resolved.settings;
-	if (getenv("ORACLE_DEBUG")) {
+	if (OracleDebugEnabled()) {
 		fprintf(stderr, "[oracle] resolved connection reference for %s\n", surface);
 	}
 	OracleVersionInfo conversion_version;
-	if (state) {
-		conversion_version = state->GetVersionInfo();
-	} else if (resolved.catalog_state) {
+	if (resolved.catalog_state) {
 		conversion_version = resolved.catalog_state->GetVersionInfo();
 	} else {
 		conversion_version.supports_json_type = true;
@@ -174,36 +145,14 @@ unique_ptr<FunctionData> OracleBindInternal(ClientContext &context, const string
 	    OracleConnectionManager::Instance().Acquire(result->connection_string, result->wallet_path, result->settings);
 	auto ctx = conn_handle->Get();
 
-	auto stmt = AllocateSharedOCIStatement(ctx->envhp, ctx->errhp, "Failed to allocate OCI statement handle");
 	OracleDebugRecordSettings(result->settings);
-
-	ub4 call_timeout_ms = static_cast<ub4>(result->settings.call_timeout_ms);
-	if (call_timeout_ms > 0) {
-		CheckOCIOptionalAttributeORA24315(
-		    OCIAttrSet(stmt.get(), OCI_HTYPE_STMT, &call_timeout_ms, 0, OCI_ATTR_CALL_TIMEOUT, ctx->errhp), ctx->errhp,
-		    "Failed to set OCI statement call timeout");
-	}
-
-	ub4 prefetch_rows = static_cast<ub4>(OracleEffectivePrefetchRows(result->settings));
-	CheckOCIError(OCIAttrSet(stmt.get(), OCI_HTYPE_STMT, &prefetch_rows, 0, OCI_ATTR_PREFETCH_ROWS, ctx->errhp),
-	              ctx->errhp, "Failed to set OCI prefetch rows");
-	auto effective_prefetch_memory = OracleEffectivePrefetchMemory(result->settings);
-	if (effective_prefetch_memory > 0) {
-		ub4 prefetch_mem = static_cast<ub4>(effective_prefetch_memory);
-		CheckOCIError(OCIAttrSet(stmt.get(), OCI_HTYPE_STMT, &prefetch_mem, 0, OCI_ATTR_PREFETCH_MEMORY, ctx->errhp),
-		              ctx->errhp, "Failed to set OCI prefetch memory");
-	}
-
-	sword status;
-
-	if (result->settings.debug_show_queries || getenv("ORACLE_DEBUG")) {
+	if (result->settings.debug_show_queries || OracleDebugEnabled()) {
 		fprintf(stderr, "[oracle] prepare (bind): %s\n", result->query.c_str());
 	}
-	status = OCIStmtPrepare(stmt.get(), ctx->errhp, reinterpret_cast<const OraText *>(result->query.c_str()),
-	                        result->query.size(), OCI_NTV_SYNTAX, OCI_DEFAULT);
-	CheckOCIError(status, ctx->errhp, "Failed to prepare OCI statement");
+	auto stmt = PrepareOCIStatement(ctx->svchp, ctx->errhp, result->query, "Failed to prepare OCI statement");
+	ApplyScanStatementAttributes(stmt.get(), ctx->errhp, result->settings);
 
-	status = OCIStmtExecute(ctx->svchp, stmt.get(), ctx->errhp, 0, 0, nullptr, nullptr, OCI_DESCRIBE_ONLY);
+	sword status = OCIStmtExecute(ctx->svchp, stmt.get(), ctx->errhp, 0, 0, nullptr, nullptr, OCI_DESCRIBE_ONLY);
 	CheckOCIError(status, ctx->errhp, "Failed to execute OCI statement (Describe)");
 
 	ub4 param_count = 0;
@@ -246,8 +195,12 @@ unique_ptr<FunctionData> OracleBindInternal(ClientContext &context, const string
 		ub2 data_size = 0;
 		CheckOCIError(OCIAttrGet(param.get(), OCI_DTYPE_PARAM, &data_size, nullptr, OCI_ATTR_DATA_SIZE, ctx->errhp),
 		              ctx->errhp, "Failed to get OCI data size");
-		ub4 col_size = char_len > 0 ? static_cast<ub4>(char_len) : (data_size > 0 ? static_cast<ub4>(data_size) : 4000);
-		result->oci_sizes.push_back(col_size);
+		ub1 raw_charset_form = SQLCS_IMPLICIT;
+		if (OCIAttrGet(param.get(), OCI_DTYPE_PARAM, &raw_charset_form, nullptr, OCI_ATTR_CHARSET_FORM, ctx->errhp) !=
+		    OCI_SUCCESS) {
+			raw_charset_form = SQLCS_IMPLICIT;
+		}
+		ub1 charset_form = (raw_charset_form == SQLCS_NCHAR) ? SQLCS_NCHAR : SQLCS_IMPLICIT;
 
 		OracleTypeMetadata type_metadata;
 		type_metadata.column_name = result->column_names.back();
@@ -262,8 +215,8 @@ unique_ptr<FunctionData> OracleBindInternal(ClientContext &context, const string
 		type_metadata.has_scale = precision != 0;
 		type_metadata.char_length = char_len;
 		type_metadata.data_length = data_size;
+		type_metadata.charset_form = charset_form;
 
-#ifdef OCI_ATTR_VECTOR_DATA_FORMAT
 		if (data_type == SQLT_VEC) {
 			ub1 vec_format = 0;
 			if (OCIAttrGet(param.get(), OCI_DTYPE_PARAM, &vec_format, nullptr, OCI_ATTR_VECTOR_DATA_FORMAT,
@@ -277,15 +230,14 @@ unique_ptr<FunctionData> OracleBindInternal(ClientContext &context, const string
 				}
 			}
 		}
-#endif
 
 		auto decision = OracleTypeRegistry::ResolveOciDescribe(type_metadata, result->settings);
 		OracleTypeRegistry::ValidateSupported(decision, type_metadata);
+		const bool rewrites = decision.RequiresQueryRewrite(conversion_version);
 		result->oracle_type_names.push_back(decision.normalized_type);
 		result->pushdown_eligible.push_back(decision.pushdown_eligible);
-		if (IsLargeOracleCategory(decision.category)) {
-			result->oci_sizes.back() = NumericLimits<ub2>::Maximum();
-		}
+		result->oci_sizes.push_back(ComputeOracleFetchBufferSize(decision.category, rewrites, data_size, char_len));
+		result->charset_forms.push_back(rewrites ? SQLCS_IMPLICIT : decision.charset_form);
 		return_types.push_back(decision.duckdb_type);
 		type_decisions.push_back(decision);
 	}
@@ -313,6 +265,92 @@ unique_ptr<FunctionData> OracleBindInternal(ClientContext &context, const string
 	result->original_types = return_types;
 	result->original_names = names;
 
+	return result;
+}
+
+} // namespace
+
+OracleBindData::OracleBindData() {
+}
+
+unique_ptr<FunctionData> OracleBindData::Copy() const {
+	auto copy = make_uniq<OracleBindData>();
+	copy->connection_string = connection_string;
+	copy->wallet_path = wallet_path;
+	copy->base_query = base_query;
+	copy->query = query;
+	copy->direct_from_sql = direct_from_sql;
+	copy->direct_select_list_sql = direct_select_list_sql;
+	copy->oci_types = oci_types;
+	copy->oci_sizes = oci_sizes;
+	copy->charset_forms = charset_forms;
+	copy->oracle_type_names = oracle_type_names;
+	copy->pushdown_eligible = pushdown_eligible;
+	copy->pushdown_clauses = pushdown_clauses;
+	copy->column_names = column_names;
+	copy->original_types = original_types;
+	copy->original_names = original_names;
+	copy->converted_select_exprs = converted_select_exprs;
+	copy->settings = settings;
+	copy->table_entry = table_entry;
+	copy->estimated_rows = estimated_rows;
+	return copy;
+}
+
+bool OracleBindData::Equals(const FunctionData &other) const {
+	const auto &other_bind_data = other.Cast<OracleBindData>();
+	return connection_string == other_bind_data.connection_string && wallet_path == other_bind_data.wallet_path &&
+	       base_query == other_bind_data.base_query && query == other_bind_data.query &&
+	       direct_from_sql == other_bind_data.direct_from_sql &&
+	       direct_select_list_sql == other_bind_data.direct_select_list_sql &&
+	       column_names == other_bind_data.column_names && original_names == other_bind_data.original_names &&
+	       original_types == other_bind_data.original_types &&
+	       converted_select_exprs == other_bind_data.converted_select_exprs &&
+	       oracle_type_names == other_bind_data.oracle_type_names &&
+	       pushdown_eligible == other_bind_data.pushdown_eligible && oci_sizes == other_bind_data.oci_sizes &&
+	       pushdown_clauses == other_bind_data.pushdown_clauses && charset_forms == other_bind_data.charset_forms &&
+	       table_entry == other_bind_data.table_entry && settings == other_bind_data.settings;
+}
+
+BindInfo OracleGetBindInfo(TableFunctionGetBindInfoInput &input) {
+	if (input.bind_data) {
+		auto &oracle_bind = input.bind_data->Cast<OracleBindData>();
+		if (oracle_bind.table_entry) {
+			return BindInfo(ScanType::TABLE);
+		}
+	}
+	return BindInfo(ScanType::EXTERNAL);
+}
+
+optional_ptr<TableCatalogEntry> OracleGetTableEntry(optional_ptr<const FunctionData> bind_data) {
+	if (bind_data) {
+		auto &oracle_bind = bind_data->Cast<OracleBindData>();
+		return oracle_bind.table_entry;
+	}
+	return nullptr;
+}
+
+unique_ptr<NodeStatistics> OracleCardinality(ClientContext &, const FunctionData *bind_data) {
+	if (bind_data) {
+		const auto &oracle_bind = bind_data->Cast<OracleBindData>();
+		if (oracle_bind.estimated_rows.IsValid() && oracle_bind.estimated_rows.GetIndex() > 0) {
+			return make_uniq<NodeStatistics>(oracle_bind.estimated_rows.GetIndex());
+		}
+	}
+	return nullptr;
+}
+
+InsertionOrderPreservingMap<string> OracleToString(TableFunctionToStringInput &input) {
+	InsertionOrderPreservingMap<string> result;
+	if (input.bind_data) {
+		const auto &bind = input.bind_data->Cast<OracleBindData>();
+		if (!bind.direct_from_sql.empty()) {
+			result["Table"] = bind.direct_from_sql;
+		}
+		if (!bind.query.empty()) {
+			result["Query"] = bind.query;
+		}
+	}
 	return result;
 }
 
@@ -374,8 +412,7 @@ unique_ptr<FunctionData> OracleScanBind(ClientContext &context, TableFunctionBin
 	    StringUtil::Format("%s.%s%s", quoted_schema.c_str(), quoted_table.c_str(), flashback_clause.c_str());
 	string query = StringUtil::Format("SELECT * FROM %s", from_sql.c_str());
 	vector<string> string_names;
-	auto result = OracleBindInternal(context, connection_string, query, return_types, string_names, nullptr, nullptr,
-	                                 true, "oracle_scan");
+	auto result = OracleBindInternal(context, connection_string, query, return_types, string_names, "oracle_scan");
 	names.clear();
 	names.reserve(string_names.size());
 	for (auto &col_name : string_names) {
@@ -406,48 +443,13 @@ unique_ptr<FunctionData> OracleQueryBind(ClientContext &context, TableFunctionBi
 	}
 
 	vector<string> string_names;
-	auto result = OracleBindInternal(context, connection_string, query, return_types, string_names, nullptr, nullptr,
-	                                 true, "oracle_query");
+	auto result = OracleBindInternal(context, connection_string, query, return_types, string_names, "oracle_query");
 	names.clear();
 	names.reserve(string_names.size());
 	for (auto &col_name : string_names) {
 		names.emplace_back(col_name);
 	}
-	auto &bind = result->Cast<OracleBindData>();
-	for (idx_t i = 0; i < bind.converted_select_exprs.size() && i < bind.pushdown_eligible.size(); i++) {
-		if (StringUtil::Contains(StringUtil::Upper(bind.converted_select_exprs[i]), "TO_CHAR")) {
-			bind.pushdown_eligible[i] = false;
-		}
-	}
 	return result;
-}
-
-static vector<idx_t> BuildOutputColumnMapping(const vector<idx_t> &column_ids, const vector<idx_t> &projection_ids,
-                                              idx_t projected_column_count) {
-	vector<idx_t> mapping;
-	if (!projection_ids.empty()) {
-		mapping.reserve(projection_ids.size());
-		for (auto projection_id : projection_ids) {
-			if (projection_id < column_ids.size()) {
-				mapping.push_back(column_ids[projection_id]);
-			} else {
-				mapping.push_back(projection_id);
-			}
-		}
-		return mapping;
-	}
-	if (!column_ids.empty()) {
-		mapping.reserve(column_ids.size());
-		for (auto column_id : column_ids) {
-			mapping.push_back(column_id);
-		}
-		return mapping;
-	}
-	mapping.reserve(projected_column_count);
-	for (idx_t i = 0; i < projected_column_count; i++) {
-		mapping.push_back(i);
-	}
-	return mapping;
 }
 
 unique_ptr<GlobalTableFunctionState> OracleInitGlobal(ClientContext &, TableFunctionInitInput &input) {
@@ -549,35 +551,13 @@ unique_ptr<GlobalTableFunctionState> OracleInitGlobal(ClientContext &, TableFunc
 	auto ctx = state->conn_handle->Get();
 	state->err = ctx->errhp;
 
-	if (bind.settings.debug_show_queries || getenv("ORACLE_DEBUG")) {
+	if (bind.settings.debug_show_queries || OracleDebugEnabled()) {
 		fprintf(stderr, "[oracle] InitGlobal: preparing query: %s\n", state->executed_query.c_str());
 	}
 
-	state->stmt = AllocateSharedOCIStatement(ctx->envhp, ctx->errhp, "Failed to allocate OCI statement handle");
 	OracleDebugRecordSettings(bind.settings);
-
-	ub4 call_timeout_ms = static_cast<ub4>(bind.settings.call_timeout_ms);
-	if (call_timeout_ms > 0) {
-		CheckOCIOptionalAttributeORA24315(
-		    OCIAttrSet(state->stmt.get(), OCI_HTYPE_STMT, &call_timeout_ms, 0, OCI_ATTR_CALL_TIMEOUT, ctx->errhp),
-		    ctx->errhp, "Failed to set OCI statement call timeout");
-	}
-
-	ub4 prefetch_rows = static_cast<ub4>(OracleEffectivePrefetchRows(bind.settings));
-	CheckOCIError(OCIAttrSet(state->stmt.get(), OCI_HTYPE_STMT, &prefetch_rows, 0, OCI_ATTR_PREFETCH_ROWS, ctx->errhp),
-	              ctx->errhp, "Failed to set OCI prefetch rows");
-	auto effective_prefetch_memory = OracleEffectivePrefetchMemory(bind.settings);
-	if (effective_prefetch_memory > 0) {
-		ub4 prefetch_mem = static_cast<ub4>(effective_prefetch_memory);
-		CheckOCIError(
-		    OCIAttrSet(state->stmt.get(), OCI_HTYPE_STMT, &prefetch_mem, 0, OCI_ATTR_PREFETCH_MEMORY, ctx->errhp),
-		    ctx->errhp, "Failed to set OCI prefetch memory");
-	}
-
-	CheckOCIError(OCIStmtPrepare(state->stmt.get(), ctx->errhp,
-	                             reinterpret_cast<const OraText *>(state->executed_query.c_str()),
-	                             state->executed_query.size(), OCI_NTV_SYNTAX, OCI_DEFAULT),
-	              ctx->errhp, "Failed to prepare OCI statement");
+	state->stmt = PrepareOCIStatement(ctx->svchp, ctx->errhp, state->executed_query, "Failed to prepare OCI statement");
+	ApplyScanStatementAttributes(state->stmt.get(), ctx->errhp, bind.settings);
 
 	state->fetch_size = OracleEffectiveArraySize(bind.settings);
 	if (state->active_bind_cols.empty()) {
@@ -589,10 +569,10 @@ unique_ptr<GlobalTableFunctionState> OracleInitGlobal(ClientContext &, TableFunc
 		ub4 dummy_size = 16;
 		state->indicators[0].resize(state->fetch_size);
 		state->return_lens[0].resize(state->fetch_size);
-		state->buffers[0].resize(dummy_size * state->fetch_size);
+		state->buffers[0].resize(static_cast<size_t>(dummy_size) * static_cast<size_t>(state->fetch_size));
 
 		CheckOCIError(OCIDefineByPos(state->stmt.get(), &state->defines[0], state->err, 1, state->buffers[0].data(),
-		                             static_cast<sb4>(dummy_size), SQLT_STR, state->indicators[0].data(),
+		                             static_cast<sb4>(dummy_size), SQLT_CHR, state->indicators[0].data(),
 		                             state->return_lens[0].data(), nullptr, OCI_DEFAULT),
 		              state->err, "Failed to define OCI dummy column");
 		CheckOCIError(OCIDefineArrayOfStruct(state->defines[0], state->err, dummy_size, sizeof(sb2), sizeof(ub2), 0),
@@ -618,36 +598,30 @@ unique_ptr<GlobalTableFunctionState> OracleInitGlobal(ClientContext &, TableFunc
 			               ? StringUtil::Format("OCI type %u", static_cast<unsigned>(bind.oci_types[bind_col_idx]))
 			               : "unknown OCI type");
 
-			ub4 size = 4000;
-			if (bind_col_idx < bind.oci_sizes.size() && bind.oci_sizes[bind_col_idx] > 0) {
-				if (bind.oci_sizes[bind_col_idx] >= NumericLimits<ub2>::Maximum()) {
-					size = NumericLimits<ub2>::Maximum();
-				} else {
-					size = bind.oci_sizes[bind_col_idx] * 4;
-				}
-			}
-			if (size < 4000) {
-				size = 4000;
-			}
-			if (size > NumericLimits<ub2>::Maximum()) {
-				size = NumericLimits<ub2>::Maximum();
-			}
+			ub4 size = (bind_col_idx < bind.oci_sizes.size() && bind.oci_sizes[bind_col_idx] > 0)
+			               ? MinValue<ub4>(bind.oci_sizes[bind_col_idx], NumericLimits<ub2>::Maximum())
+			               : 4000;
 
 			state->indicators[active_idx].resize(state->fetch_size);
 			state->return_lens[active_idx].resize(state->fetch_size);
 
-			ub2 type = SQLT_STR;
+			ub2 type = SQLT_CHR;
 			if (bind_col_idx < bind.original_types.size() &&
 			    bind.original_types[bind_col_idx].id() == LogicalTypeId::BLOB) {
 				type = SQLT_BIN;
 			}
-			state->buffers[active_idx].resize(size * state->fetch_size);
+			state->buffers[active_idx].resize(static_cast<size_t>(size) * static_cast<size_t>(state->fetch_size));
 
 			CheckOCIError(OCIDefineByPos(state->stmt.get(), &state->defines[active_idx], state->err, active_idx + 1,
 			                             state->buffers[active_idx].data(), static_cast<sb4>(size), type,
 			                             state->indicators[active_idx].data(), state->return_lens[active_idx].data(),
 			                             nullptr, OCI_DEFAULT),
 			              state->err, "Failed to define OCI column");
+
+			if (type == SQLT_CHR && bind_col_idx < bind.charset_forms.size() &&
+			    bind.charset_forms[bind_col_idx] == SQLCS_NCHAR) {
+				ApplyNCharDefineAttributes(state->defines[active_idx], state->err);
+			}
 
 			CheckOCIError(
 			    OCIDefineArrayOfStruct(state->defines[active_idx], state->err, size, sizeof(sb2), sizeof(ub2), 0),
@@ -677,7 +651,7 @@ void OracleQueryFunction(ClientContext &context, TableFunctionInput &data, DataC
 
 	if (!gstate.executed) {
 		const auto &sql_to_execute = gstate.executed_query.empty() ? bind_data.query : gstate.executed_query;
-		if (bind_data.settings.debug_show_queries || getenv("ORACLE_DEBUG")) {
+		if (bind_data.settings.debug_show_queries || OracleDebugEnabled()) {
 			fprintf(stderr, "[oracle] executing SQL (once): %s\n", sql_to_execute.c_str());
 		}
 		OracleDebugRecordQuery(sql_to_execute);
@@ -696,7 +670,7 @@ void OracleQueryFunction(ClientContext &context, TableFunctionInput &data, DataC
 	    OCIAttrGet(gstate.stmt.get(), OCI_HTYPE_STMT, &rows_fetched, nullptr, OCI_ATTR_ROWS_FETCHED, ctx->errhp),
 	    ctx->errhp, "Failed to get rows fetched");
 	OracleDebugRecordFetch(rows_fetched);
-	if (getenv("ORACLE_DEBUG")) {
+	if (OracleDebugEnabled()) {
 		fprintf(stderr, "[oracle] fetch status=%d rows=%u\n", status, static_cast<uint32_t>(rows_fetched));
 	}
 
@@ -739,16 +713,8 @@ void OracleQueryFunction(ClientContext &context, TableFunctionInput &data, DataC
 		const auto &column_name = gstate.active_col_names[active_idx];
 		const auto &oracle_type = gstate.active_oracle_types[active_idx];
 
-		for (idx_t row_idx = 0; row_idx < rows_fetched; row_idx++) {
-			if (inds[row_idx] == -1) {
-				FlatVector::SetNull(output_vector, row_idx, true);
-				continue;
-			}
-			const char *ptr = col_buf + (row_idx * element_size);
-			ub2 actual_len = lens[row_idx];
-			OracleConversionContext conversion_context {column_name, oracle_type, target_type, row_idx};
-			SetOracleOutputValue(context, output_vector, row_idx, ptr, actual_len, target_type, conversion_context);
-		}
+		PopulateOracleOutputColumn(context, output_vector, rows_fetched, col_buf, element_size, inds, lens, target_type,
+		                           column_name, oracle_type);
 	}
 	output.SetChildCardinality(rows_fetched);
 	if (status == OCI_NO_DATA) {
