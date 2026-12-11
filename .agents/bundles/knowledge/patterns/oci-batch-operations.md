@@ -11,8 +11,8 @@ generated:
   at: 2026-11-07T17:36:00Z
 verified:
   - by: agent:bb-learn
-    at: 2026-12-11T17:48:00Z
-    commit: 4980576
+    at: 2026-12-11T19:45:00Z
+    commit: 66879cd
 sources:
   - id: oracle-scan
     resource: repo:src/oracle_scan.cpp::OracleQueryFunction
@@ -21,7 +21,7 @@ sources:
     resource: repo:src/storage/oracle_write.cpp::OracleWriteGlobalState::SinkFormatted
     title: Cross-chunk array bind staging, geometric buffer growth, selective rebind, and async write execution
   - id: oracle-write-finalize
-    resource: repo:src/storage/oracle_write.cpp::OracleWriteFinalize
+    resource: repo:src/storage/oracle_write.cpp::OracleWriteGlobalState::FinalizeAndCommit
     title: Final-batch OCI_COMMIT_ON_SUCCESS commit fusion
   - id: type-conv
     resource: repo:src/oracle_type_conversion.cpp::PopulateOracleOutputColumn
@@ -83,7 +83,7 @@ OracleDebugRecordFetch(rows_fetched);
 - **Fixed-Width Binary Scalars**: `BIGINT` uses `SQLT_INT` (8B), `FLOAT` uses `SQLT_BFLOAT` (4B), and `DOUBLE` uses `SQLT_BDOUBLE` (8B)[^oracle-scan].
 - **Binary `DATE` & `DECIMAL`**: `DATE` uses 7-byte `SQLT_DAT` decoded directly to `timestamp_t` without text parsing. `DECIMAL` uses 21-byte `SQLT_NUM` with pure-C++ base-100 decoding (`DecodeOracleBinaryNumber`) directly into `int16_t`, `int32_t`, `int64_t`, or `hugeint_t`[^type-conv].
 - **Descriptor Arrays for `TIMESTAMP*`**: `TIMESTAMP`, `TIMESTAMP WITH TIME ZONE`, and `TIMESTAMP WITH LOCAL TIME ZONE` bind pre-allocated `OCIDateTimeArray` handles (`SQLT_TIMESTAMP`, `SQLT_TIMESTAMP_TZ`, `SQLT_TIMESTAMP_LTZ`) decoded via `OCIDateTimeGetDate`, `OCIDateTimeGetTime`, and `OCIDateTimeGetTimeZoneOffset`[^oracle-scan][^type-conv].
-- **Binary & Compact Text Columns**: `BLOB` and `RAW` define `SQLT_BIN` (preserving exact bytes including trailing `0x00`). Text, `JSON`, `VECTOR`, `GEOMETRY`, and `oracle_number_as = 'VARCHAR'` define compact `SQLT_CHR` (`+ SQLCS_NCHAR` and `CHARSET_ID = 873` for national text) within the `65535`-byte `FP-OCI-02` cap[^oracle-scan][^type-conv].
+- **Binary & Compact Text Columns**: `BLOB` and `RAW` define `SQLT_BIN` (preserving exact bytes including trailing `0x00`). Text, `JSON`, `VECTOR`, `GEOMETRY`, and `oracle_number_as = 'VARCHAR'` define compact `SQLT_CHR` (`+ SQLCS_NCHAR` and `CHARSET_ID = 873` for national text) within the `65535`-byte `ub2` OCI limit[^oracle-scan][^type-conv].
 - **Branchless Indicator Reduction & Fast Copies**: Each batch runs a branchless OR-reduction (`ind_mask |= inds[r]`) across indicators before checking for truncation (`ind == -2 || ind > 0`). When `ind_mask == 0`, `PopulateBinaryScalarColumn` copies `BIGINT`, `FLOAT`, and `DOUBLE` columns in one `std::memcpy`[^oracle-scan][^type-conv].
 - **Direct `VECTOR` List Writes**: `PopulateVectorListColumn` parses serialized `VECTOR` elements directly into `ListVector::Reserve` child buffers with `std::memcpy`, avoiding per-element `duckdb::Value` allocations. Every scan chunk finishes with `output.SetChildCardinality(rows_fetched)`[^oracle-scan][^type-conv].
 - **Direct Execute-and-Fetch & Async Prefetch**: The initial `OCIStmtExecute(..., iters = fetch_size, ...)` saves a round-trip and records its rows via `OracleDebugRecordFetch`. Once `full_batches >= 2` and `fetch_status != OCI_NO_DATA`, `OracleScanStreamState` decodes `OCIDateTime` columns first and dispatches `OCIStmtFetch2` into the alternate buffer on a background thread (`OCI_THREADED`)[^oracle-scan].
@@ -122,7 +122,7 @@ OCIStmtExecute(svchp, stmt, errhp, iters /* staged_rows */, 0,
 
 ### Column-Wise Array Binding Invariants
 
-1. **Geometric Buffer Growth & Selective Rebind**: Variable-width `SQLT_CHR` (`+ SQLCS_NCHAR` and `CHARSET_ID = 873` for national text) and `SQLT_BIN` buffers start at 64 bytes (`OracleWriteInitialBufferSize`). They grow geometrically (`max(old * 2, aligned)`) up to the 65535-byte `FP-OCI-02` cap and rebind (`needs_rebind`) only the columns that resized or when switching double buffers[^oracle-write].
+1. **Geometric Buffer Growth & Selective Rebind**: Variable-width `SQLT_CHR` (`+ SQLCS_NCHAR` and `CHARSET_ID = 873` for national text) and `SQLT_BIN` buffers start at 64 bytes (`OracleWriteInitialBufferSize`). They grow geometrically (`max(old * 2, aligned)`) up to the `65535`-byte `ub2` OCI limit and rebind (`needs_rebind`) only the columns that resized or when switching double buffers using a shared `bind_handles` array on `OracleWriteGlobalState`[^oracle-write].
 2. **Binary Temporal & Decimal Write Rules**: `DATE` binds via 7-byte `OCIDate` (`SQLT_ODT`), while `TIMESTAMP`, `TIMESTAMP WITH TIME ZONE`, and `TIMESTAMP WITH LOCAL TIME ZONE` bind pre-allocated `OCIDateTimeArray` handles populated with `OCIDateTimeConstruct`. `FLOAT`/`DOUBLE` writes targeting `NUMBER`/`FLOAT` bind shortest decimal text (`SQLT_CHR` via `duckdb_fmt::format_to`), while `BINARY_FLOAT`/`BINARY_DOUBLE` bind `SQLT_BDOUBLE`[^oracle-write].
-3. **Cross-Chunk Accumulation & Final-Batch Commit Fusion**: `SinkFormatted` accumulates rows across multiple DuckDB chunks up to `max_batch_size` before flushing. On `Finalize`, `OracleWriteFinalize` (`FinalizeAndCommit()`) executes the remaining staged rows with `OCI_COMMIT_ON_SUCCESS`, eliminating an extra `OCITransCommit` round-trip[^oracle-write][^oracle-write-finalize].
+3. **Cross-Chunk Accumulation & Final-Batch Commit Fusion**: `SinkFormatted` accumulates rows across multiple DuckDB chunks up to `max_batch_size` before flushing. On `Finalize`, `OracleWriteGlobalState::FinalizeAndCommit()` executes the remaining staged rows with `OCI_COMMIT_ON_SUCCESS`, eliminating an extra `OCITransCommit` round-trip[^oracle-write][^oracle-write-finalize].
 4. **Async Multi-Batch Execution & Rollback**: Once `submitted_batches >= 2` (two or more write batches), non-final flushes execute `OCIStmtExecute` on a background worker thread with a dedicated `OCIHandlePtr<OCIError>` (`worker_errhp`) while the main thread stages the alternate buffer. Any error or destructor teardown joins the worker thread first and rolls back uncommitted work via `OCITransRollback`[^oracle-write].

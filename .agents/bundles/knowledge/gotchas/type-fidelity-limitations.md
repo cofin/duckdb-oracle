@@ -11,8 +11,8 @@ generated:
   at: 2026-11-15T17:29:00Z
 verified:
   - by: agent:bb-learn
-    at: 2026-12-11T17:55:00Z
-    commit: 4980576
+    at: 2026-12-11T19:45:00Z
+    commit: 66879cd
 sources:
   - id: num-reg
     resource: repo:src/oracle_type_registry.cpp::NumberLogicalType
@@ -61,7 +61,7 @@ sources:
 
 ## Temporal Binary Paths, UTC Pushdown & ICU Session-Timezone Behavior
 
-- **Native Binary `SQLT_DAT` & `OCIDateTime` Paths**: Scans define Oracle `DATE` as 7-byte `SQLT_DAT` (`DecodeOracleBinaryDate`) and `TIMESTAMP`/`TZ`/`LTZ` as `OCIDateTime` descriptors (`DecodeOracleDateTime` via `OCIDateTimeGetDate`, `OCIDateTimeGetTime`, and `OCIDateTimeGetTimeZoneOffset`)[^type-conv]. Writes bind `DATE` as `SQLT_ODT` and `TIMESTAMP`/`TZ`/`LTZ` via pre-allocated `OCIDateTimeArray` and `OCIDateTimeConstruct` with `"+00:00"` for zoned types[^write-prepare].
+- **Native Binary `SQLT_DAT` & `OCIDateTime` Paths**: Scans define Oracle `DATE` as 7-byte `SQLT_DAT` (`DecodeOracleBinaryDate`) and `TIMESTAMP`/`TZ`/`LTZ` as `OCIDateTime` descriptors (`DecodeOracleDateTime` via `OCIDateTimeGetDate`, `OCIDateTimeGetTime`, and `OCIDateTimeGetTimeZoneOffset`)[^type-conv]. Writes bind `DATE` as `SQLT_ODT` and `TIMESTAMP`/`TZ`/`LTZ` via pre-allocated `OCIDateTimeArray` and `OCIDateTimeConstruct` with `"+00:00"` for zoned types[^write-prepare]. Both directions apply symmetric astronomical/historical BC year conversion (`duck_year = oracle_year < 0 ? oracle_year + 1 : oracle_year`; `oracle_year = duck_year <= 0 ? duck_year - 1 : duck_year`), rejecting write years outside Oracle's `-4712..9999` range (excluding year `0`).
 - **`TIMESTAMP(7..9)` Microsecond Truncation**: DuckDB `TIMESTAMP` stores microseconds. Oracle fractional seconds past 6 digits truncate (`fsec / 1000`) on binary read and scale (`micros * 1000`) on binary write[^type-conv][^write-prepare].
 - **UTC Session Normalization & Pushdown**: `OracleConnectionManager::CreateConnection` sets session `TIME_ZONE = '+00:00'` and `NLS_TIMESTAMP_TZ_FORMAT = 'YYYY-MM-DD HH24:MI:SS.FFTZH:TZM'` (no space before offset). Both `TIMESTAMP WITH TIME ZONE` and `TIMESTAMP WITH LOCAL TIME ZONE` map to UTC-normalized `LogicalType::TIMESTAMP` with `pushdown_eligible = true`[^type-reg]. `ConstantToSQL` emits `TIMESTAMP 'YYYY-MM-DD HH:MM:SS.ffffff +00:00'` for zoned predicates[^pushdown-const].
 - **Session `TIME_ZONE` Effects**: Because session `TIME_ZONE` is pinned to `'+00:00'`, Oracle SQL expressions using `CURRENT_DATE`, `CURRENT_TIMESTAMP`, or `LOCALTIMESTAMP` evaluate in UTC, and source offsets normalize to UTC instants (`SYS_EXTRACT_UTC`).

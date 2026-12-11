@@ -6,7 +6,7 @@ title: "Switch scan defines to native binary OCI types, execute initial fetch vi
 description: "Refactor OracleScanState into double-buffered OracleScanBufferSlot buffers with strict RAII teardown order, define BIGINT/FLOAT/DOUBLE/DATE/DECIMAL/TIMESTAMP* natively, run initial fetch via OCIStmtExecute(iters = fetch_size), and activate a background OCI_THREADED prefetch thread after two full batches."
 worksheet_format: full
 status: draft
-state: pending
+state: completed
 priority: P1
 verification_strategy: behavior_tdd
 depends_on:
@@ -36,7 +36,7 @@ blocked_reason: null
 unblock_condition: null
 next_step: null
 created_at: 2026-12-11T01:56:26Z
-commit: null
+commit: d90772d
 tags: [oracle, scan, binary-defines, async-prefetch, performance]
 sources:
   - id: table-func-hdr
@@ -54,6 +54,7 @@ sources:
   - id: sibling-spec
     resource: repo:.agents/bundles/specs/encoding-reliability-and-cleanup/spec.md
     title: "Prerequisite specification establishing PrepareOCIStatement, OCIStmtPtr, SQLT_CHR/SQLCS_NCHAR, and ComputeOracleFetchBufferSize"
+completed_at: 2026-12-11T16:43:07Z
 ---
 
 # Switch scan defines to native binary OCI types, execute initial fetch via OCIStmtExecute(iters = fetch_size), and add double-buffered async prefetch thread
@@ -218,3 +219,5 @@ make test-unit
 ## Notes & Discoveries
 
 - Oracle's OCI Programmer's Guide explicitly supports passing a previously allocated non-null `*defnpp` to `OCIDefineByPos` between `OCIStmtFetch2` calls to redirect output buffers without reallocating define handles.
+- Captured `slot.truncation_ora1406` immediately after `OCIStmtExecute`/`OCIStmtFetch2` before `OCIAttrGet(..., OCI_ATTR_ROWS_FETCHED)` so `errhp` cannot be overwritten prior to checking `ORA-01406`, while still throwing per-column indicator truncation errors before `slot.truncation_ora1406`.
+- Verified offline via `CCACHE_DISABLE=1 make release`, `clang-format --dry-run --Werror src/*.cpp src/storage/*.cpp src/include/*.hpp`, `CCACHE_DISABLE=1 make tidy-check`, `./build/release/test/unittest "test/unit_tests/test_query_function.test"`, and `make test-unit`. `make lint` could not download `black==24.*` into `format_venv` inside the offline sandbox, and live containerized `make integration` remains to be run at end-of-chapter verification.

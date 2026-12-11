@@ -4,14 +4,14 @@ flow_id: max-performance-tuning
 title: "Maximum Non-Breaking Performance Optimization (2x-10x+)"
 description: "Layer zero-RTT connection release, native binary OCI defines, async pipelining, catalog batching, write commit fusion, DuckDB 2.0 OptimizerExtension pushdown, and snapshot-consistent parallel scans onto duckdb-oracle on top of encoding-reliability-and-cleanup with zero breaking changes."
 status: draft
-state: planned
+state: completed
 has_chapters: true
 chapters:
   - zero-rtt-pool-catalog-and-binary-scans
   - write-pipeline-optimizer-and-parallel-scans
   - perf-benchmarks-fidelity-and-docs
-current_chapter: perf-benchmarks-fidelity-and-docs
-current_task: perf-benchmarks-fidelity-and-docs:t01
+current_chapter: null
+current_task: null
 planning_quality: standard
 planning_degraded_reason: null
 kind: Spec
@@ -19,7 +19,7 @@ parent_prd: null
 plan_revision: 1
 plan_commit: db141fb
 state_revision: 1
-last_reviewed_commit: null
+last_reviewed_commit: 66879cd
 created_at: 2026-12-11T01:45:40Z
 tags: [oracle, oci, performance, duckdb, pushdown, binary-defines, parallelism]
 sources:
@@ -276,16 +276,16 @@ This specification builds directly on the interfaces established by sibling spec
 
 ## 3. Documentation & OKF Knowledge Plan
 
-- `[0/10 files documented]` `.agents/bundles/knowledge/architecture/oracle-oci-subsystem.md` — document `OCI_ATTR_TRANSACTION_IN_PROGRESS` (`484`) zero-RTT read release, `OCIArrayDescriptorAlloc`/`Free`, `OCIDateTime*` descriptor lifecycle, and updated lazy OCI symbol count.
-- `[0/10 files documented]` `.agents/bundles/knowledge/architecture/duckdb-extension-architecture.md` — document `OracleOptimizerExtension` (`LIMIT`, `TopN`, aggregates, `DISTINCT`), `OracleInitLocal` parallel `AS OF SCN` scans, `filter_pushdown = true` + static filter lifting + dynamic join bounds, zero-RTT `GetStatistics()`, and single-connection `ATTACH` / bulk schema scan.
-- `[0/10 files documented]` `.agents/bundles/knowledge/patterns/oci-batch-operations.md` — document native binary defines (`SQLT_INT`/`BFLOAT`/`BDOUBLE`/`DAT`/`NUM`/`OCIDateTime`), OR-reduction `memcpy`, `OCIStmtExecute(iters = fetch_size)`, double-buffered async prefetch/write threading, and 256-row metadata fetching.
-- `[0/10 files documented]` `.agents/bundles/knowledge/patterns/duckdb-pushdown.md` — document recursive `CONJUNCTION_OR`, NULL-safe `COMPARE_NOT_IN`, `IN <= 1000`, UTC `TIMESTAMP_TZ`, `OptimizerExtension` rewrites, and dynamic HashJoin semi-join filter extraction.
-- `[0/10 files documented]` `.agents/bundles/knowledge/patterns/duckdb-write-pipeline.md` — document cached `PlanInsert` metadata, selective column rebind, binary `OCIDateTime` writes, `OracleInsertLocalState` formatting, cross-chunk buffering, final `OCI_COMMIT_ON_SUCCESS` fusion, and async multi-batch writes.
-- `[0/10 files documented]` `.agents/bundles/knowledge/decisions/adr-001-in-tree-oci-c-abi-lazy-loading.md` — refresh the in-tree OCI symbol inventory and `EnsureOCILoaded` entrypoint reference after adding the 6 `OCIDateTime`/`OCIArrayDescriptor` symbols.
-- `[0/10 files documented]` `.agents/bundles/knowledge/domains/oracle-oci.md` — update fetch datatype table to binary defines and expand `OCI_COMMIT_ON_SUCCESS` scope to final-batch write commit fusion.
-- `[0/10 files documented]` `.agents/bundles/knowledge/decisions/adr-002-oracle-number-mapping.md` — document native 21-byte `SQLT_NUM` binary reads while preserving ADR-002 decimal text writes.
-- `[0/10 files documented]` `.agents/bundles/knowledge/domains/duckdb-extension.md` — replace retired `OracleWriteGlobalState::Sink` URI and update `filter_pushdown = true`, `OptimizerExtension`, and `OracleInitLocal`.
-- `[0/10 files documented]` `.agents/bundles/knowledge/gotchas/type-fidelity-limitations.md` — update binary `SQLT_NUM`/`SQLT_DAT`/`OCIDateTime` fidelity notes, UTC `TIMESTAMP_TZ` pushdown, and ICU session-timezone cast behavior.
+- `[10/10 files documented]` `.agents/bundles/knowledge/architecture/oracle-oci-subsystem.md` — document `OCI_ATTR_TRANSACTION_IN_PROGRESS` (`484`) zero-RTT read release, `OCIArrayDescriptorAlloc`/`Free`, `OCIDateTime*` descriptor lifecycle, and updated lazy OCI symbol count.
+- `[10/10 files documented]` `.agents/bundles/knowledge/architecture/duckdb-extension-architecture.md` — document `RegisterOracleOptimizerExtension` (`LIMIT`, `TopN`, aggregates, `DISTINCT`), `OracleInitLocal` parallel `AS OF SCN` scans, `filter_pushdown = true` + static filter lifting + dynamic join bounds, zero-RTT `GetStatistics()`, and single-connection `ATTACH` / bulk schema scan.
+- `[10/10 files documented]` `.agents/bundles/knowledge/patterns/oci-batch-operations.md` — document native binary defines (`SQLT_INT`/`BFLOAT`/`BDOUBLE`/`DAT`/`NUM`/`OCIDateTime`), OR-reduction `memcpy`, `OCIStmtExecute(iters = fetch_size)`, double-buffered async prefetch/write threading, and 256-row metadata fetching.
+- `[10/10 files documented]` `.agents/bundles/knowledge/patterns/duckdb-pushdown.md` — document recursive `CONJUNCTION_OR`, NULL-safe `COMPARE_NOT_IN`, `IN <= 1000`, UTC `TIMESTAMP_TZ`, `OptimizerExtension` rewrites, and dynamic HashJoin semi-join filter extraction.
+- `[10/10 files documented]` `.agents/bundles/knowledge/patterns/duckdb-write-pipeline.md` — document cached `PlanInsert` metadata, selective column rebind, binary `OCIDateTime` writes, `OracleInsertLocalState` formatting, cross-chunk buffering, final `OCI_COMMIT_ON_SUCCESS` fusion, and async multi-batch writes.
+- `[10/10 files documented]` `.agents/bundles/knowledge/decisions/adr-001-in-tree-oci-c-abi-lazy-loading.md` — refresh the in-tree OCI symbol inventory and `EnsureOCILoaded` entrypoint reference after adding the 6 `OCIDateTime`/`OCIArrayDescriptor` symbols.
+- `[10/10 files documented]` `.agents/bundles/knowledge/domains/oracle-oci.md` — update fetch datatype table to binary defines and expand `OCI_COMMIT_ON_SUCCESS` scope to final-batch write commit fusion.
+- `[10/10 files documented]` `.agents/bundles/knowledge/decisions/adr-002-oracle-number-mapping.md` — document native 21-byte `SQLT_NUM` binary reads while preserving ADR-002 decimal text writes.
+- `[10/10 files documented]` `.agents/bundles/knowledge/domains/duckdb-extension.md` — replace retired `OracleWriteGlobalState::Sink` URI and update `filter_pushdown = true`, `OptimizerExtension`, and `OracleInitLocal`.
+- `[10/10 files documented]` `.agents/bundles/knowledge/gotchas/type-fidelity-limitations.md` — update binary `SQLT_NUM`/`SQLT_DAT`/`OCIDateTime` fidelity notes, UTC `TIMESTAMP_TZ` pushdown, and ICU session-timezone cast behavior.
 
 ## 4. Requirement-to-Task Traceability Matrix
 
@@ -298,18 +298,18 @@ This specification builds directly on the interfaces established by sibling spec
 
 ## 5. Implementation Plan
 
-- [ ] zero-rtt-pool-catalog-and-binary-scans — Zero-RTT Pool Release, Atomic Debug Stats, Catalog Batching & Native Binary Async Scans (chapters/zero-rtt-pool-catalog-and-binary-scans/spec.md)
+- [x] [f2d9284] zero-rtt-pool-catalog-and-binary-scans — Zero-RTT Pool Release, Atomic Debug Stats, Catalog Batching & Native Binary Async Scans (chapters/zero-rtt-pool-catalog-and-binary-scans/spec.md)
   - **Chapter Recovery Checkpoint**: `make release && make lint && make test-unit`
-- [ ] write-pipeline-optimizer-and-parallel-scans — Write Pipeline Commit Fusion, DuckDB 2.0 OptimizerExtension, Expanded/Dynamic Pushdown & Parallel AS OF SCN Scans (chapters/write-pipeline-optimizer-and-parallel-scans/spec.md)
+- [x] [f2d9284] write-pipeline-optimizer-and-parallel-scans — Write Pipeline Commit Fusion, DuckDB 2.0 OptimizerExtension, Expanded/Dynamic Pushdown & Parallel AS OF SCN Scans (chapters/write-pipeline-optimizer-and-parallel-scans/spec.md)
   - **Chapter Recovery Checkpoint**: `make release && make lint && make test-unit`
-- [ ] perf-benchmarks-fidelity-and-docs — Fidelity Regression Tests, 6-Workload Benchmark Runner & OKF Knowledge Synchronization (chapters/perf-benchmarks-fidelity-and-docs/spec.md)
+- [x] [f2d9284] perf-benchmarks-fidelity-and-docs — Fidelity Regression Tests, 6-Workload Benchmark Runner & OKF Knowledge Synchronization (chapters/perf-benchmarks-fidelity-and-docs/spec.md)
   - **Chapter Recovery Checkpoint**: `make release && make lint && make test-unit && make integration && bb validate --okf --strict --workspace . --json`
 
 ## 6. Current State & Remaining Plan Snapshot
 
-- Active state: `planned` (`status: draft`, `planning_quality: standard`)
-- Prerequisite flow: `encoding-reliability-and-cleanup`
-- Current chapter / task: `zero-rtt-pool-catalog-and-binary-scans` / `"zero-rtt-pool-catalog-and-binary-scans:t01"`
-- Completed chapters: `0/3`
-- Last reviewed commit: `null`
-- Next step: Run preflight and independent spec review across the three chapters (25 worksheets), then approve the spec to start Chapter 1 (`zero-rtt-pool-catalog-and-binary-scans`) after `encoding-reliability-and-cleanup`.
+- Active state: `completed` (`status: draft`, `planning_quality: standard`) on stacked branch `feat/max-performance-tuning` (branched from `feat/bb-setup`, PR #53)
+- Prerequisite flow: `encoding-reliability-and-cleanup` (`completed`, PR #53 opened against `main`)
+- Completed chapters: `3/3` (`25/25` tasks done across `zero-rtt-pool-catalog-and-binary-scans`, `write-pipeline-optimizer-and-parallel-scans`, and `perf-benchmarks-fidelity-and-docs`)
+- Current chapter / task: `null` / `null`
+- Verification: `make release`, `clang-format --dry-run --Werror`, `make tidy-check` (16/16), `make test-unit` (17/17), live Oracle 23ai/26ai integration suites under both `TZ=UTC` and `TZ=America/New_York` (including dual `NLS_LANG` encoding passes), live 6-workload `scripts/benchmark_oracle.sh`, and `bb validate --okf --strict --workspace . --json`
+- Independent review: completed across `oracle-oci-reviewer`, `duckdb-extension-reviewer`, and `cpp-code-reviewer` with all P0/P1/P2 findings resolved and re-verified.

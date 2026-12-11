@@ -6,7 +6,7 @@ title: "Implement DuckDB 2.0 OracleOptimizerExtension for static filter lifting,
 description: "Create src/include/oracle_optimizer.hpp and src/oracle_optimizer.cpp (added to CMakeLists.txt) to lift non-optional static table_filters into LogicalFilter while retaining dynamic_filters, and push LogicalAggregate (COUNT(*)/COUNT(col)/MIN/MAX), LogicalDistinct, LogicalTopN (explicit NULLS FIRST/LAST), and LogicalLimit on direct Oracle scans."
 worksheet_format: full
 status: draft
-state: pending
+state: completed
 priority: P1
 verification_strategy: behavior_tdd
 depends_on:
@@ -39,7 +39,7 @@ last_verified_commit: null
 verification_evidence: null
 created_at: 2026-12-11T01:56:26Z
 updated_at: 2026-12-11T01:56:26Z
-commit: null
+commit: d90772d
 sources:
   - id: duckdb-opt
     resource: repo:duckdb/src/include/duckdb/optimizer/optimizer_extension.hpp::OptimizerExtension
@@ -57,6 +57,7 @@ sources:
     resource: repo:CMakeLists.txt
     title: "Extension source file list"
 tags: [oracle, optimizer, duckdb, limit, topn, aggregate, distinct]
+completed_at: 2026-12-11T17:12:46Z
 ---
 
 # Implement DuckDB 2.0 OracleOptimizerExtension for static filter lifting, LIMIT, TopN, safe aggregates, and DISTINCT
@@ -172,3 +173,8 @@ Out of scope: calling `RegisterOracleOptimizerExtension` inside `src/oracle_sett
 - [ ] `make release && make lint && make test-unit` exits `0`.
 
 ## Notes & Discoveries
+
+- `OracleBindData` does not carry a `column_metadata` field (column metadata lives on `OracleTableEntry`); clearing `bind->table_entry = nullptr` in `TryPushdownAggregate` ensures `OracleTableScanStatistics` returns `nullptr` without indexing base-table metadata with synthetic aggregate IDs.
+- `KeywordHelper::WriteQuoted` is `[[deprecated]]` in DuckDB v2.0.1; `src/oracle_optimizer.cpp` uses `KeywordHelper::WriteQuotedAndEscaped(name, '"')` matching `src/oracle_scan.cpp`.
+- `make lint` (`format-check`) fails in this offline sandbox because DuckDB's `format_venv` attempts to install `black==24.*` from PyPI. Verified directly with `clang-format --dry-run --Werror src/include/oracle_optimizer.hpp src/oracle_optimizer.cpp`, `make tidy-check`, and `clang-tidy -p build/tidy src/oracle_optimizer.cpp` (0 warnings).
+- Live SQL pushdown (`LIMIT`, `TopN`, `COUNT(*)`/`COUNT(col)`/`MIN`/`MAX`, `DISTINCT`) activates once `t09` registers `RegisterOracleOptimizerExtension` in `src/oracle_settings.cpp` and is verified against live Oracle in Chapter 3.

@@ -6,17 +6,17 @@ chapter_id: zero-rtt-pool-catalog-and-binary-scans
 title: "Zero-RTT Pool Release, Atomic Debug Stats, Catalog Batching & Native Binary Async Scans"
 description: "Add binary datetime and transaction-state OCI C ABI bindings, skip read-only release rollback RTTs, make debug counters lock-free atomic, batch catalog metadata and zero-RTT NOT NULL statistics, and upgrade scans to native binary OCI defines with direct execute-and-fetch and double-buffered async prefetch."
 status: draft
-state: planned
+state: completed
 planning_status: complete
 depends_on_chapters: []
 replan_trigger: null
-current_task: zero-rtt-pool-catalog-and-binary-scans:t01
+current_task: null
 planning_quality: standard
 planning_degraded_reason: null
 plan_revision: 1
 plan_commit: db141fb
 state_revision: 1
-last_reviewed_commit: null
+last_reviewed_commit: 66879cd
 created_at: 2026-12-11T01:56:26Z
 tags: [oracle, oci, performance, catalog, binary-defines, async-prefetch]
 sources:
@@ -284,21 +284,21 @@ Delivering R1 through R5 removes those bottlenecks without breaking existing con
 
 ### Step 1: OCI ABI, Atomic Stats, Catalog State & Type Metadata Foundations (parallel, separate files)
 
-- [ ] t01 — Declare and lazily resolve binary datetime and transaction-state OCI C ABI symbols and add RAII `OCIDateTimeArray` (tasks/t01-oci-datetime-tx-abi-and-raii.md)
-- [ ] t02 — Convert numeric `oracle_debug_stats` counters to lock-free `std::atomic<idx_t>` (tasks/t02-lock-free-atomic-debug-stats.md)
-- [ ] t03 — Raise metadata fetch to 256 rows and optimize `OracleCatalogState` single-connection init, partition reuse, and uppercase/`user_*` queries (tasks/t03-catalog-init-partition-and-user-views.md)
-- [ ] t04 — Persist Oracle wire `oci_type` and `nullable` metadata on `OracleTypeDecision` and `OracleColumnMetadata` (tasks/t04-type-registry-oci-type-and-nullable.md)
+- [x] [d90772d] t01 — Declare and lazily resolve binary datetime and transaction-state OCI C ABI symbols and add RAII `OCIDateTimeArray` (tasks/t01-oci-datetime-tx-abi-and-raii.md)
+- [x] [d90772d] t02 — Convert numeric `oracle_debug_stats` counters to lock-free `std::atomic<idx_t>` (tasks/t02-lock-free-atomic-debug-stats.md)
+- [x] [d90772d] t03 — Raise metadata fetch to 256 rows and optimize `OracleCatalogState` single-connection init, partition reuse, and uppercase/`user_*` queries (tasks/t03-catalog-init-partition-and-user-views.md)
+- [x] [d90772d] t04 — Persist Oracle wire `oci_type` and `nullable` metadata on `OracleTypeDecision` and `OracleColumnMetadata` (tasks/t04-type-registry-oci-type-and-nullable.md)
 
 ### Step 2: Zero-RTT Release, Bulk Schema Scan/Statistics & Binary Column Decoders (parallel after Step 1, separate files)
 
-- [ ] t05 — Skip read-only `OCITransRollback` RTT via `transaction_dirty` and zero-RTT `OCI_ATTR_TRANSACTION_IN_PROGRESS` (tasks/t05-zero-rtt-readonly-connection-release.md)
-- [ ] t06 — Wire `InitializeMetadata`, bulk schema `CreateBulk` scan, zero-RTT `NOT NULL` `GetStatistics`, and `oci_types` scan bind propagation (tasks/t06-bulk-schema-scan-and-zero-rtt-stats.md)
-- [ ] t07 — Implement pure-C++ `SQLT_NUM`, `SQLT_DAT`, `OCIDateTime`, OR-reduction `memcpy`, and direct `ListVector::Reserve` `VECTOR` column decoders (tasks/t07-binary-column-decoders-and-direct-vector.md)
+- [x] [d90772d] t05 — Skip read-only `OCITransRollback` RTT via `transaction_dirty` and zero-RTT `OCI_ATTR_TRANSACTION_IN_PROGRESS` (tasks/t05-zero-rtt-readonly-connection-release.md)
+- [x] [d90772d] t06 — Wire `InitializeMetadata`, bulk schema `CreateBulk` scan, zero-RTT `NOT NULL` `GetStatistics`, and `oci_types` scan bind propagation (tasks/t06-bulk-schema-scan-and-zero-rtt-stats.md)
+- [x] [d90772d] t07 — Implement pure-C++ `SQLT_NUM`, `SQLT_DAT`, `OCIDateTime`, OR-reduction `memcpy`, and direct `ListVector::Reserve` `VECTOR` column decoders (tasks/t07-binary-column-decoders-and-direct-vector.md)
 
 ### Step 3: Dirty-Transaction Write/Execute Hooks & Native Binary Async Scan Engine (parallel after Step 2, separate files)
 
-- [ ] t08 — Mark write and `oracle_execute` connections dirty before DML execution and clear after confirmed commit or rollback (tasks/t08-mark-write-and-execute-tx-dirty.md)
-- [ ] t09 — Switch scan defines to native binary OCI types, execute initial fetch via `OCIStmtExecute(iters = fetch_size)`, and add double-buffered async prefetch thread (tasks/t09-binary-scan-defines-and-async-prefetch.md)
+- [x] [d90772d] t08 — Mark write and `oracle_execute` connections dirty before DML execution and clear after confirmed commit or rollback (tasks/t08-mark-write-and-execute-tx-dirty.md)
+- [x] [d90772d] t09 — Switch scan defines to native binary OCI types, execute initial fetch via `OCIStmtExecute(iters = fetch_size)`, and add double-buffered async prefetch thread (tasks/t09-binary-scan-defines-and-async-prefetch.md)
 
 - **Chapter Recovery Checkpoint**: `make release && make lint && make test-unit` (plus `SKIP_BUILD=1 ORACLE_IMAGE=gvenzl/oracle-free:23-slim-faststart make integration` when a container runtime is available).
 

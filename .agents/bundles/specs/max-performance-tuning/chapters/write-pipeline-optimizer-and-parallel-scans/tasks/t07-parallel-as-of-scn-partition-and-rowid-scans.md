@@ -6,7 +6,7 @@ title: "Implement snapshot-consistent AS OF SCN parallel partition and ROWID-ran
 description: "Extract OracleScanStreamState for single and parallel scan streams, implement OracleInitLocal and dynamic OracleScanState::MaxThreads(), plan shared AS OF SCN PARTITION and USER_EXTENTS/DBA_EXTENTS ROWID-range splits with silent single-thread fallback, and run work-stealing parallel execution in OracleQueryFunction."
 worksheet_format: full
 status: draft
-state: pending
+state: completed
 priority: P1
 verification_strategy: behavior_tdd
 depends_on:
@@ -35,7 +35,7 @@ last_verified_commit: null
 verification_evidence: null
 created_at: 2026-12-11T01:56:26Z
 updated_at: 2026-12-11T01:56:26Z
-commit: null
+commit: d90772d
 sources:
   - id: table-func-hdr
     resource: repo:src/include/oracle_table_function.hpp::OracleScanState
@@ -50,6 +50,7 @@ sources:
     resource: repo:duckdb/src/include/duckdb/function/table_function.hpp::LocalTableFunctionState
     title: "DuckDB v2.0.1 parallel table scan global/local state contract"
 tags: [oracle, scan, parallel, flashback-scn, rowid, partition]
+completed_at: 2026-12-11T17:10:43Z
 ---
 
 # Implement snapshot-consistent AS OF SCN parallel partition and ROWID-range scans via OracleScanLocalState and dynamic MaxThreads
@@ -173,3 +174,10 @@ Out of scope: registering `OracleInitLocal` on `TableFunction` in `src/storage/o
 - [ ] `make release && make lint && make test-unit` exits `0`.
 
 ## Notes & Discoveries
+
+- Extracted `OracleScanStreamState` with strict bottom-to-top RAII destruction order (`prefetch_thread` joined in `~OracleScanStreamState()` -> `stmt` -> `slots` -> `worker_err` -> `conn_handle`) and added `OracleParallelSplit`, `OracleScanLocalState`, `OracleInitLocal`, and dynamic `OracleScanState::MaxThreads()`.
+- Wrapped `DBMS_ROWID.ROWID_CREATE(1, ...)` calls in `ROWIDTOCHAR(...)` inside the single `UNION ALL` conversion query so `OracleConnection::Query` receives canonical 18-char `VARCHAR2` strings cleanly without `SQLT_RDD` buffer-sizing ambiguity, and validated characters against `[A-Za-z0-9+/]` before building `CHARTOROWID(...)` predicates.
+- Guarded single-partition tables (`part_meta.is_partitioned && part_meta.partition_names.size() < 2`) to return `{}` immediately before issuing extent queries, and preserved `if (!data.local_state)` defensive check in `OracleQueryFunction` until `t09` wires `OracleInitLocal` onto `TableFunction`.
+- Verification caveats:
+  - Live Oracle 23ai partitioned / multi-extent parallel scan and unprivileged fallback integration tests are deferred to Chapter 3 after `t09` registers `OracleInitLocal` and sets `OracleBindData::is_base_table`.
+  - `make format-check` could not install `black==24.*` inside the offline sandbox; verified formatting and static analysis directly via `clang-format --dry-run --Werror src/include/oracle_table_function.hpp src/oracle_scan.cpp && make tidy-check` (0 warnings across all 16 files), `make release`, and `make test-unit` (17/17 passed). Also observed an unrelated formatting violation in undeclared file `src/oracle_optimizer.cpp:565` (left untouched per ownership rules).

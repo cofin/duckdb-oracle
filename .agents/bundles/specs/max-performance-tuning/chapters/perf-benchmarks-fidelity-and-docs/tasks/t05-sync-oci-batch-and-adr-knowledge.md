@@ -6,7 +6,7 @@ title: "OKF Knowledge Sync: OCI Subsystem, Batch Operations, Domain & ADRs"
 description: "Synchronize oracle-oci-subsystem.md, oci-batch-operations.md, domains/oracle-oci.md, adr-001, and adr-002 with live post-Chapter-1/2 OCI C ABI symbols (29), zero-RTT read release, binary scan defines, async prefetch/write, atomic stats, and valid repo: URIs."
 status: draft
 worksheet_format: compact
-state: pending
+state: completed
 priority: P1
 verification_strategy: documentation_validation
 depends_on: []
@@ -40,7 +40,7 @@ generated:
   by: "agent:bb-planner"
   at: "2026-12-11T01:58:00Z"
 created_at: "2026-12-11T01:58:00Z"
-commit: null
+commit: f2d9284
 tags: [okf, knowledge, oracle, oci, adr]
 sources:
   - id: oci-arch
@@ -64,6 +64,7 @@ sources:
   - id: conn-mgr
     resource: "repo:src/oracle_connection_manager.cpp::OracleContext::~OracleContext"
     title: "OCI context teardown and pool lifecycle"
+completed_at: 2026-12-11T17:53:59Z
 ---
 
 # OKF Knowledge Sync: OCI Subsystem, Batch Operations, Domain & ADRs

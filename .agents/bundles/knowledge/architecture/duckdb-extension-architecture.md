@@ -11,8 +11,8 @@ generated:
   at: 2026-11-07T17:36:00Z
 verified:
   - by: agent:bb-learn
-    at: 2026-12-11T17:55:00Z
-    commit: 4980576
+    at: 2026-12-11T19:45:00Z
+    commit: 66879cd
 sources:
   - id: ext-entry
     resource: repo:src/oracle_extension.cpp::LoadInternal
@@ -108,9 +108,9 @@ DUCKDB_CPP_EXTENSION_ENTRY(oracle, loader) {
 - **Residual Static Filter Lifting**: `LiftStaticTableFilters` inspects `LogicalGet::table_filters` on Oracle scans and lifts static predicates back into a `LogicalFilter` above the scan while leaving `dynamic_filters` intact for runtime extraction[^optimizer-ext].
 - **Direct Scan Eligibility**: Operator rewrites run only on direct Oracle table scans (`!bind.direct_from_sql.empty()` with `bind.settings.enable_pushdown`, no duplicate column names, no remaining `table_filters`, and excluding raw `oracle_query`)[^optimizer-ext].
 - **Rewritten Logical Operators**:
-  - `LogicalLimit`: Pushes constant `LIMIT`/`OFFSET` into `OFFSET m ROWS FETCH NEXT n ROWS ONLY` on Oracle and caps `OCI_ATTR_PREFETCH_ROWS`[^optimizer-ext].
-  - Safe `LogicalTopN`: Pushes `ORDER BY` columns with explicit `NULLS FIRST`/`NULLS LAST` (under `NLS_SORT = 'BINARY'`) alongside `OFFSET`/`FETCH NEXT`[^optimizer-ext].
-  - Exact `LogicalAggregate`: Rewrites ungrouped and grouped `COUNT(*)`, `COUNT(col)`, `MIN(col)`, and `MAX(col)` directly onto the Oracle scan and rewires parent column bindings via `CorrelatedColumnBindingReplacer`[^optimizer-ext].
+  - `LogicalLimit`: Pushes constant `LIMIT`/`OFFSET` into `OFFSET m ROWS FETCH NEXT n ROWS ONLY` on Oracle and caps `OCI_ATTR_PREFETCH_ROWS`, skipping scans beneath volatile or throwing projections[^optimizer-ext].
+  - Safe `LogicalTopN`: Pushes `ORDER BY` columns with explicit `NULLS FIRST`/`NULLS LAST` (under `NLS_SORT = 'BINARY'`) alongside `OFFSET`/`FETCH NEXT`, excluding `SQLCS_NCHAR` (`NVARCHAR2`) ordering columns and volatile or throwing projections[^optimizer-ext].
+  - Exact `LogicalAggregate`: Rewrites ungrouped and grouped `COUNT(*)`, `COUNT(col)`, `MIN(col)`, and `MAX(col)` directly onto the Oracle scan (excluding `SQLCS_NCHAR` on `MIN`/`MAX`) and rewires parent column bindings via `CorrelatedColumnBindingReplacer`[^optimizer-ext].
   - `LogicalDistinct`: Emits `SELECT DISTINCT` when distinct targets match all emitted pushdown-eligible columns[^optimizer-ext].
 
 ## 3. Storage Extension & Per-ATTACH Catalog Hierarchy
@@ -119,8 +119,8 @@ DuckDB attaches Oracle databases via `ATTACH '' AS ora (TYPE oracle, ...)` throu
 
 - **`OracleAttach` & Transaction Manager**: Allocates an isolated `make_shared_ptr<OracleCatalogState>` per `ATTACH`, applies per-attach options via `ApplyOptions`, registers the alias, and pairs it with `OracleTransactionManager`[^storage-ext].
 - **`OracleCatalogState` (`src/storage/oracle_catalog.cpp`)**[^catalog-state]:
-  - **`InitializeMetadata()`**: Runs once on `ATTACH` using a single pooled connection to query `SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA')`, `SYS_CONTEXT('USERENV', 'SESSION_USER')`, and Oracle version detection (`DetectOracleVersionWithConnection`)[^catalog-state].
-  - **`user_*` View Routing & Uppercase Predicates**: When `IsSessionUserOwner(schema)` holds, metadata queries target `user_objects`, `user_tables`, `user_tab_columns`, `user_part_tables`, and `user_part_key_columns` instead of `all_*` views. `BuildIdentifierPredicate` emits exact `col = :1` predicates for uppercase identifiers to preserve dictionary index scans[^catalog-state].
+  - **`InitializeMetadata()`**: Runs once on `ATTACH` using a single pooled connection outside `OracleCatalogState::lock` to query `SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA')`, `SYS_CONTEXT('USERENV', 'SESSION_USER')`, and Oracle version detection (`ProbeOracleVersionWithConnection`)[^catalog-state].
+  - **`user_*` View Routing & Uppercase Predicates**: When `IsSessionUserOwner(schema)` holds, metadata queries target `user_objects`, `user_tables`, `user_tab_columns`, `user_part_tables`, and `user_part_key_columns` instead of `all_*` views. `BuildOracleIdentifierPredicate` emits exact `col = :1` predicates for uppercase identifiers to preserve dictionary index scans[^catalog-state].
   - **Single-Connection `LoadPartitionMetadata()`**: Reuses one `OracleConnection` across partition table, partition key, partition name, and subpartition queries without extra pool checkouts[^catalog-state].
   - **Cache Generation & Pointer Stability**: `ClearCaches()` increments an atomic `cache_generation` counter. `OracleCatalog` and `OracleSchemaEntry` retire evicted entries into `retired_schemas`/`retired_tables` so in-flight pointers remain valid[^catalog-state][^schema-entry].
   - **Local Synonym Filtering & Attach Overrides**: `ListObjects` enumerates only local (`db_link IS NULL`) synonyms targeting tables, views, or materialized views. `attach_overridden_keys` preserves `ATTACH` options unless overridden by `SettingScope::LOCAL`.
@@ -137,9 +137,9 @@ DuckDB attaches Oracle databases via `ATTACH '' AS ora (TYPE oracle, ...)` throu
 `OracleInitGlobal`, `OracleInitLocal`, and `OracleScanState::MaxThreads()` (`src/oracle_scan.cpp`) coordinate parallel `AS OF SCN` scans across multiple pooled connections[^parallel-scan]:
 
 - **Eligibility & Worker Cap**: Parallel planning activates on direct base-table scans with `estimated_rows >= 100000` (`PARALLEL_SCAN_MIN_ROWS`) and `connection_limit >= 2`. Worker count is capped at `MinValue<idx_t>(connection_limit, 8)` (`PARALLEL_SCAN_MAX_WORKERS`) and limited by available splits[^parallel-scan].
-- **Snapshot SCN Acquisition**: `TryPlanParallelSplits` reads a consistent snapshot SCN via `SELECT CURRENT_SCN FROM V$DATABASE` with fallback to `DBMS_FLASHBACK.GET_SYSTEM_CHANGE_NUMBER`[^parallel-scan].
+- **Snapshot SCN Acquisition**: `TryPlanParallelSplits` reads a consistent snapshot SCN via `SELECT CURRENT_SCN FROM V$DATABASE` (fallback `DBMS_FLASHBACK.GET_SYSTEM_CHANGE_NUMBER`) and probes `AS OF SCN <scn> WHERE 1 = 0` before enumerating partitions or extents. Single-use SCN/ROWID split statements release with `OCI_STRLS_CACHE_DELETE` so they do not evict reusable entries from the session statement cache[^parallel-scan].
 - **Split Strategies**:
-  - **Partitioned Tables**: Loads cached `LoadPartitionMetadata` and emits one `PARTITION ("P") AS OF SCN <scn>` split per partition when at least two partitions exist[^parallel-scan].
+  - **Partitioned Tables**: Loads partition metadata via `LoadPartitionMetadataWithConnection` on the planning connection after capturing `CURRENT_SCN`, emitting one `PARTITION ("P") AS OF SCN <scn>` split per partition when at least two partitions exist[^parallel-scan].
   - **Non-Partitioned Tables**: Queries `DBA_EXTENTS` joined with `USER_OBJECTS` (for `session_user`) or `ALL_OBJECTS` (for other owners) because `USER_EXTENTS` omits `RELATIVE_FNO` and `BLOCK_ID`, merges contiguous block runs, and synthesizes `ROWID` ranges via `DBMS_ROWID.ROWID_CREATE` over `AS OF SCN <scn>`[^parallel-scan].
 - **Silent Single-Thread Fallback**: `MaxThreads()` falls back to `1` without error when SCN or extent privileges are unavailable, when an explicit `AS OF` clause is set, or when pushed `LIMIT`, `TopN`, `AGGREGATE`, or `DISTINCT` is active[^parallel-scan].
 

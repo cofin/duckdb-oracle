@@ -6,7 +6,7 @@ title: "Implement pure-C++ SQLT_NUM, SQLT_DAT, OCIDateTime, OR-reduction memcpy,
 description: "Extend PopulateOracleOutputColumn with an OracleColumnBatch overload decoding native SQLT_INT/SQLT_BFLOAT/SQLT_BDOUBLE via branchless all-valid memcpy, 7-byte SQLT_DAT, 21-byte pure-C++ base-100 SQLT_NUM into int16_t/int32_t/int64_t/hugeint_t, OCIDateTime* arrays for TIMESTAMP/TZ/LTZ, and direct ListVector::Reserve VECTOR decoding with zero Value boxing."
 worksheet_format: full
 status: draft
-state: pending
+state: completed
 priority: P1
 verification_strategy: behavior_tdd
 depends_on:
@@ -34,7 +34,7 @@ blocked_reason: null
 unblock_condition: null
 next_step: null
 created_at: 2026-12-11T01:56:26Z
-commit: null
+commit: d90772d
 tags: [oracle, conversion, binary-defines, decimal, timestamp, vector]
 sources:
   - id: type-conv-hdr
@@ -49,6 +49,7 @@ sources:
   - id: sibling-spec
     resource: repo:.agents/bundles/specs/encoding-reliability-and-cleanup/spec.md
     title: "Prerequisite specification establishing RawSlice BLOB preservation and base PopulateOracleOutputColumn"
+completed_at: 2026-12-11T16:33:54Z
 ---
 
 # Implement pure-C++ SQLT_NUM, SQLT_DAT, OCIDateTime, OR-reduction memcpy, and direct ListVector::Reserve VECTOR column decoders
@@ -211,3 +212,4 @@ make test-unit
 ## Notes & Discoveries
 
 - In DuckDB `v2.0.1`, `ListVector::GetData` and `ListVector::GetEntry` are marked `[[deprecated]]`; using `FlatVector::GetDataMutable<list_entry_t>` and `ListVector::GetChildMutable` keeps `clang-tidy` and builds warning-free.
+- Offline sandbox verification: `CCACHE_DISABLE=1 make release`, `make test-unit` (17/17 passed), `clang-format --dry-run --Werror src/include/oracle_type_conversion.hpp src/oracle_type_conversion.cpp`, and `clang-tidy` via `build/tidy` on `src/oracle_type_conversion.cpp` (with full `src/` header filter) all exited `0`. `make lint`'s `format-check` target could not install `black==24.*` offline in the sandbox, and live `OCIDateTime*` / container Oracle 23ai integration tests remain deferred to `t09` wiring and the chapter checkpoint.

@@ -11,8 +11,8 @@ generated:
   at: 2026-11-07T17:36:00Z
 verified:
   - by: agent:bb-learn
-    at: 2026-12-11T17:55:00Z
-    commit: 4980576
+    at: 2026-12-11T19:45:00Z
+    commit: 66879cd
 sources:
   - id: oracle-scan
     resource: repo:src/oracle_scan.cpp::OracleInitGlobal
@@ -37,7 +37,7 @@ sources:
 - Attached table scans and `oracle_scan` enable `projection_pushdown = true`, `filter_pushdown = true`, `filter_prune = false`, `supports_pushdown_type = OracleSupportsPushdownType`, `pushdown_complex_filter = OraclePushdownComplexFilter`, and `TableFunctionInitialization::INITIALIZE_ON_EXECUTE`[^oracle-scan][^pushdown-complex].
 - `RegisterOracleOptimizerExtension` lifts residual static `LogicalGet::table_filters` back into `LogicalFilter` while preserving `dynamic_filters` for runtime extraction. A fallback `ExpressionExecutor` in `OracleInitGlobal` evaluates any remaining static table filters when `OptimizerType::EXTENSION` is disabled[^optimizer-ext][^oracle-scan].
 - `OracleInitGlobal` calls `TryExtractOracleDynamicFilters` at execution start to push HashJoin semi-join bounds (`>=`, `<=`, `>`, `<`, `=`, `IN <= 1000`) into Oracle `WHERE` clauses while DuckDB's HashJoin still verifies exact matches[^oracle-scan][^pushdown-dynamic].
-- `OracleOptimizerExtension` rewrites `LogicalLimit` (`OFFSET m ROWS FETCH NEXT n ROWS ONLY` with capped `OCI_ATTR_PREFETCH_ROWS`), safe `LogicalTopN` (explicit `NULLS FIRST`/`NULLS LAST`), exact ungrouped/grouped `COUNT(*)`/`COUNT(col)`/`MIN`/`MAX`, and `LogicalDistinct` over direct Oracle scans[^optimizer-ext].
+- `RegisterOracleOptimizerExtension` (`OracleOptimizePlan`) rewrites `LogicalLimit` (`OFFSET m ROWS FETCH NEXT n ROWS ONLY` with capped `OCI_ATTR_PREFETCH_ROWS`), safe `LogicalTopN` (explicit `NULLS FIRST`/`NULLS LAST`, excluding `SQLCS_NCHAR` and volatile/throwing projections), exact ungrouped/grouped `COUNT(*)`/`COUNT(col)`/`MIN`/`MAX` (excluding `SQLCS_NCHAR` on `MIN`/`MAX`), and `LogicalDistinct` over direct Oracle scans[^optimizer-ext].
 - `OraclePushdownComplexFilter` supports recursive `CONJUNCTION_OR` (every branch translatable with the `''` empty-string guard preserved), NULL-safe `COMPARE_NOT_IN`, `IN <= 1000`, UTC `TIMESTAMP_TZ` (`+00:00`) literals, and `NVARCHAR2` `N'...'` / `UNISTR('...')` literals[^pushdown-complex][^pushdown-const].
 <!-- truth: end -->
 
@@ -65,9 +65,9 @@ Enabling `filter_pushdown = true` with `filter_prune = false` and `INITIALIZE_ON
 
 | DuckDB Operator | Oracle SQL Rewrite | Guardrails & Execution Behavior |
 | :--- | :--- | :--- |
-| `LogicalLimit` | `OFFSET m ROWS FETCH NEXT n ROWS ONLY` | Constant `LIMIT`/`OFFSET` only; caps `OCI_ATTR_PREFETCH_ROWS = MinValue<ub4>(prefetch_rows, limit + 1)` and `fetch_size` in `OracleInitGlobal`[^oracle-scan][^optimizer-ext]. |
-| `LogicalTopN` | `ORDER BY "C" ASC\|DESC NULLS FIRST\|LAST OFFSET m ROWS FETCH NEXT n ROWS ONLY` | Direct pushdown-eligible columns only; explicit `NULLS FIRST`/`NULLS LAST` under `NLS_SORT = 'BINARY'`[^optimizer-ext]. |
-| `LogicalAggregate` | `SELECT ["G", ...] COUNT(*) \| COUNT("C") \| MIN("C") \| MAX("C") ... [GROUP BY ...]` | Exact ungrouped and grouped aggregates without `DISTINCT`, `FILTER`, `ORDER BY`, or multiple grouping sets; rewires column bindings with `CorrelatedColumnBindingReplacer`[^optimizer-ext]. |
+| `LogicalLimit` | `OFFSET m ROWS FETCH NEXT n ROWS ONLY` | Constant `LIMIT`/`OFFSET` only; skips volatile or throwing projections; caps `OCI_ATTR_PREFETCH_ROWS = MinValue<ub4>(prefetch_rows, limit + 1)` and `fetch_size` in `OracleInitGlobal`[^oracle-scan][^optimizer-ext]. |
+| `LogicalTopN` | `ORDER BY "C" ASC\|DESC NULLS FIRST\|LAST OFFSET m ROWS FETCH NEXT n ROWS ONLY` | Direct pushdown-eligible columns excluding `SQLCS_NCHAR` (`NVARCHAR2`) and volatile/throwing projections; explicit `NULLS FIRST`/`NULLS LAST` under `NLS_SORT = 'BINARY'`[^optimizer-ext]. |
+| `LogicalAggregate` | `SELECT ["G", ...] COUNT(*) \| COUNT("C") \| MIN("C") \| MAX("C") ... [GROUP BY ...]` | Exact ungrouped and grouped aggregates without `DISTINCT`, `FILTER`, `ORDER BY`, or multiple grouping sets (excluding `SQLCS_NCHAR` on `MIN`/`MAX`); rewires column bindings with `CorrelatedColumnBindingReplacer`[^optimizer-ext]. |
 | `LogicalDistinct` | `SELECT DISTINCT ...` | Direct `DistinctType::DISTINCT` without `ORDER BY` when distinct targets match all emitted pushdown-eligible columns[^optimizer-ext]. |
 
 ## 4. Complex Filter Pushdown (`OraclePushdownComplexFilter`)

@@ -11,8 +11,8 @@ generated:
   at: 2026-11-07T17:36:00Z
 verified:
   - by: agent:bb-learn
-    at: 2026-12-11T05:25:00Z
-    commit: 293c117
+    at: 2026-12-11T19:45:00Z
+    commit: 66879cd
 sources:
   - id: oci-utils
     resource: repo:src/include/oracle_utils.hpp::CheckOCIOptionalAttributeORA24315
@@ -80,7 +80,7 @@ Oracle Instant Client relies on Linux kernel asynchronous I/O (`libaio`).
 ## 3. 64 KB (`65535`-Byte) Fetch Buffers & Indicator Truncation vs `ORA-24347`
 
 In `src/oracle_scan.cpp`, `src/oracle_type_registry.cpp`, and `src/storage/oracle_table_entry.cpp`[^oracle-scan][^buf-size]:
-- `ComputeOracleFetchBufferSize` sizes `SQLT_CHR` and `SQLT_BIN` fetch buffers: `64` bytes for scalar non-strings (`NUMERIC`, `FLOATING`, `TEMPORAL`, `TIMESTAMP_TZ`, `TIMESTAMP_LTZ`, `INTERVAL`), `MaxValue(data_length, 64)` for `RAW`/`ROW_ID`, UTF-8-scaled `MaxValue(char_length * 4, data_length)` (with `64`-byte floor and `4000`-byte fallback) for `STANDARD` `VARCHAR2`/`CHAR`/`NVARCHAR2`/`NCHAR`, and the maximum `ub2` define capacity (`65535` bytes, `FP-OCI-02`) for `CLOB`, `NCLOB`, `BLOB`, `JSON`, `XMLTYPE`, `SDO_UTIL.TO_WKTGEOMETRY(col)`, and `VECTOR_SERIALIZE(col RETURNING CLOB)`.
+- `ComputeOracleFetchBufferSize` sizes `SQLT_CHR` and `SQLT_BIN` fetch buffers: `64` bytes for scalar non-strings (`NUMERIC`, `FLOATING`, `TEMPORAL`, `TIMESTAMP_TZ`, `TIMESTAMP_LTZ`, `INTERVAL`), `MaxValue(data_length, 64)` for `RAW`/`ROW_ID`, UTF-8-scaled `MaxValue(char_length * 4, data_length)` (with `64`-byte floor and `4000`-byte fallback) for `STANDARD` `VARCHAR2`/`CHAR`/`NVARCHAR2`/`NCHAR`, and the maximum `ub2` define capacity (`65535` bytes) for `CLOB`, `NCLOB`, `BLOB`, `JSON`, `XMLTYPE`, `SDO_UTIL.TO_WKTGEOMETRY(col)`, and `VECTOR_SERIALIZE(col RETURNING CLOB)`.
 - During `OCIStmtFetch2`, `OracleQueryFunction` inspects `ind == -2 || ind > 0` across all fetched rows and columns *before* checking `status == OCI_SUCCESS_WITH_INFO`, and on `OCI_SUCCESS_WITH_INFO` only raises a truncation error if `OCIErrorCodeMatches(errhp, 1406)` (`ORA-01406`), ignoring benign `ORA-24347` warnings (NULL column in an aggregate function)[^oracle-scan].
 
 ## 4. Unconstrained NUMBER Mapping & Floating-Point Write Precision
@@ -89,7 +89,7 @@ Oracle tables and expressions frequently declare numeric columns without precisi
 - `OracleTypeRegistry::NumberLogicalType` maps `NUMBER(*, s)` (`s <= 38`) to `DECIMAL(38, s)`, negative-scale `NUMBER(p, -s)` (`p + s <= 38`) to `DECIMAL(p + s, 0)`, and overscaled `NUMBER(p, s > p)` (`s <= 38`) to `DECIMAL(s, s)`.
 - Unconstrained `NUMBER` (and out-of-range variants) resolve to `settings.number_as` (`oracle_number_as`, defaulting to `LogicalType::DOUBLE`), while file-local `OracleBindInternal` sets `has_scale = false` whenever `OCI_ATTR_PRECISION == 0` so computed `oracle_query` expressions respect `oracle_number_as`, and `ResolveOciDescribe` keeps `SQLT_NUM`/`SQLT_VNU` with `scale == -127` as `DOUBLE` (`OCI FLOAT`).
 - Mapping `NUMBER` to `'VARCHAR'` disables predicate pushdown (`pushdown_eligible = false`).
-- On `INSERT INTO`, `OracleTypeRegistry::ResolveWrite` binds `FLOAT`/`DOUBLE` inputs as shortest round-trip decimal text (`SQLT_CHR` via `duckdb_fmt::format`) when targeting non-binary Oracle columns (`NUMBER`, `FLOAT`), rejecting `NaN`/`Infinity` while preserving `SQLT_BDOUBLE` for `BINARY_FLOAT`/`BINARY_DOUBLE`.
+- On `INSERT INTO`, `OracleTypeRegistry::ResolveWrite` binds `FLOAT`/`DOUBLE` inputs as shortest round-trip decimal text (`SQLT_CHR` via `duckdb_fmt::format_to`) when targeting non-binary Oracle columns (`NUMBER`, `FLOAT`), rejecting `NaN`/`Infinity` while preserving `SQLT_BDOUBLE` for `BINARY_FLOAT`/`BINARY_DOUBLE`.
 
 ## 5. Timezone Handling on TSTZ / LTZ
 

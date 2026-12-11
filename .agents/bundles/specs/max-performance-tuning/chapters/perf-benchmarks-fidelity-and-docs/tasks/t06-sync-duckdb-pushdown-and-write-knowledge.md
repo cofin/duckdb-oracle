@@ -6,7 +6,7 @@ title: "OKF Knowledge Sync: DuckDB Architecture, Domain, Pushdown, Write & Type 
 description: "Synchronize duckdb-extension-architecture.md, domains/duckdb-extension.md, duckdb-pushdown.md, duckdb-write-pipeline.md, and gotchas/type-fidelity-limitations.md with live OptimizerExtension, dynamic HashJoin pushdown, parallel AS OF SCN scans, zero-RTT GetStatistics(), catalog batching, and write commit fusion."
 status: draft
 worksheet_format: compact
-state: pending
+state: completed
 priority: P1
 verification_strategy: documentation_validation
 depends_on: []
@@ -40,7 +40,7 @@ generated:
   by: "agent:bb-planner"
   at: "2026-12-11T01:58:00Z"
 created_at: "2026-12-11T01:58:00Z"
-commit: null
+commit: f2d9284
 tags: [okf, knowledge, duckdb, pushdown, write-pipeline]
 sources:
   - id: ddb-arch
@@ -67,6 +67,7 @@ sources:
   - id: table-entry
     resource: "repo:src/storage/oracle_table_entry.cpp::OracleTableEntry::GetStatistics"
     title: "Attached table statistics seam"
+completed_at: 2026-12-11T18:02:33Z
 ---
 
 # OKF Knowledge Sync: DuckDB Architecture, Domain, Pushdown, Write & Type Fidelity

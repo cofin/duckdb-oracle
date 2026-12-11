@@ -6,13 +6,13 @@ chapter_id: perf-benchmarks-fidelity-and-docs
 title: "Fidelity Regression Tests, 6-Workload Benchmark Runner & OKF Knowledge Synchronization"
 description: "Verify binary OCI defines, async prefetch, OptimizerExtension and dynamic pushdown, write commit fusion, zero-RTT pool release, parallel AS OF SCN scans, and catalog batching through canonical tests, a reproducible 6-workload benchmark runner, and synchronized OKF v0.3 knowledge chapters."
 status: draft
-state: planned
+state: completed
 planning_status: complete
 depends_on_chapters:
   - zero-rtt-pool-catalog-and-binary-scans
   - write-pipeline-optimizer-and-parallel-scans
 replan_trigger: null
-current_task: perf-benchmarks-fidelity-and-docs:t01
+current_task: null
 planning_quality: standard
 planning_degraded_reason: null
 kind: Spec
@@ -20,7 +20,7 @@ parent_prd: null
 plan_revision: 1
 plan_commit: db141fb
 state_revision: 1
-last_reviewed_commit: null
+last_reviewed_commit: 66879cd
 generated:
   by: "agent:bb-planner"
   at: "2026-12-11T01:58:00Z"
@@ -207,13 +207,13 @@ This chapter closes the `max-performance-tuning` flow on `main` (DuckDB `v2.0.1`
 
 ## 5. Implementation Plan
 
-- [ ] t01 — Binary Scan Defines, OCIDateTime, VECTOR, Async Prefetch & Offline Pinned Defaults (tasks/t01-binary-scan-async-and-offline-tests.md)
-- [ ] t02 — OptimizerExtension, Expanded Filter & Dynamic HashJoin Pushdown Regression Tests (tasks/t02-optimizer-and-pushdown-tests.md)
-- [ ] t03 — Write Commit Fusion, Cross-Chunk Batching, Rollback & Zero-RTT Pool Release Tests (tasks/t03-write-fusion-rollback-and-pool-tests.md)
-- [ ] t04 — Parallel AS OF SCN Scan Parity, Unprivileged Fallback & Catalog Metadata/Statistics Tests (tasks/t04-parallel-scn-and-catalog-metadata-tests.md)
-- [ ] t05 — OKF Knowledge Sync: OCI Subsystem, Batch Operations, Domain & ADRs (tasks/t05-sync-oci-batch-and-adr-knowledge.md)
-- [ ] t06 — OKF Knowledge Sync: DuckDB Architecture, Domain, Pushdown, Write & Type Fidelity (tasks/t06-sync-duckdb-pushdown-and-write-knowledge.md)
-- [ ] t07 — Reproducible 6-Workload Oracle Benchmark Runner (tasks/t07-six-workload-benchmark-runner.md)
+- [x] [f2d9284] t01 — Binary Scan Defines, OCIDateTime, VECTOR, Async Prefetch & Offline Pinned Defaults (tasks/t01-binary-scan-async-and-offline-tests.md)
+- [x] [f2d9284] t02 — OptimizerExtension, Expanded Filter & Dynamic HashJoin Pushdown Regression Tests (tasks/t02-optimizer-and-pushdown-tests.md)
+- [x] [f2d9284] t03 — Write Commit Fusion, Cross-Chunk Batching, Rollback & Zero-RTT Pool Release Tests (tasks/t03-write-fusion-rollback-and-pool-tests.md)
+- [x] [f2d9284] t04 — Parallel AS OF SCN Scan Parity, Unprivileged Fallback & Catalog Metadata/Statistics Tests (tasks/t04-parallel-scn-and-catalog-metadata-tests.md)
+- [x] [f2d9284] t05 — OKF Knowledge Sync: OCI Subsystem, Batch Operations, Domain & ADRs (tasks/t05-sync-oci-batch-and-adr-knowledge.md)
+- [x] [f2d9284] t06 — OKF Knowledge Sync: DuckDB Architecture, Domain, Pushdown, Write & Type Fidelity (tasks/t06-sync-duckdb-pushdown-and-write-knowledge.md)
+- [x] [f2d9284] t07 — Reproducible 6-Workload Oracle Benchmark Runner (tasks/t07-six-workload-benchmark-runner.md)
 
 ## 6. Current State & Remaining Plan Snapshot
 

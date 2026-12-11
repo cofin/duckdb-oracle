@@ -6,7 +6,7 @@ title: "Write Commit Fusion, Cross-Chunk Batching, Rollback & Zero-RTT Pool Rele
 description: "Add live Oracle regressions in write.test, write_rollback.test, and test_connection_pool_lifecycle.test covering cached PlanInsert metadata, selective column rebind, binary OCIDateTime writes, cross-chunk batching, final OCI_COMMIT_ON_SUCCESS fusion, async write rollback, and zero-RTT read-only connection release."
 status: draft
 worksheet_format: compact
-state: pending
+state: completed
 priority: P1
 verification_strategy: integration_acceptance
 depends_on: []
@@ -34,7 +34,7 @@ generated:
   by: "agent:bb-planner"
   at: "2026-12-11T01:58:00Z"
 created_at: "2026-12-11T01:58:00Z"
-commit: null
+commit: f2d9284
 tags: [oracle, write-pipeline, rollback, connection-pool, testing]
 sources:
   - id: write-test
@@ -49,6 +49,7 @@ sources:
   - id: adr-002
     resource: "repo:.agents/bundles/knowledge/decisions/adr-002-oracle-number-mapping.md"
     title: "ADR-002: Decimal text float write binding invariant"
+completed_at: 2026-12-11T17:32:56Z
 ---
 
 # Write Commit Fusion, Cross-Chunk Batching, Rollback & Zero-RTT Pool Release Tests

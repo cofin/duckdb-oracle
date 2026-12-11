@@ -11,8 +11,8 @@ generated:
   at: 2026-11-07T17:36:00Z
 verified:
   - by: agent:bb-learn
-    at: 2026-12-11T17:48:00Z
-    commit: 4980576
+    at: 2026-12-11T19:45:00Z
+    commit: 66879cd
 sources:
   - id: oci-api
     resource: repo:src/include/oracle_oci_api.hpp
@@ -36,7 +36,7 @@ sources:
     resource: repo:src/oracle_scan.cpp::OracleQueryFunction
     title: Native binary scan defines, execute-and-fetch, and indicator checks
   - id: oracle-write
-    resource: repo:src/storage/oracle_write.cpp::OracleWriteFinalize
+    resource: repo:src/storage/oracle_write.cpp::OracleWriteGlobalState::FinalizeAndCommit
     title: Final-batch OCI_COMMIT_ON_SUCCESS commit fusion in write finalize
 ---
 
@@ -46,7 +46,7 @@ sources:
 - Every OCI statement follows the cached lifecycle through `PrepareOCIStatement` (`OCIStmtPrepare2` backed by `OCI_STMT_CACHE`) -> `OCIBindByPos` -> `OCIStmtExecute` -> `OCIDefineByPos` + `OCIStmtFetch2` -> `OCIStmtRelease` (via `OCIStmtPtr`)[^oci-api][^oci-prepare].
 - Indicator checks run a branchless OR-reduction (`ind_mask |= inds[r]`) before inspecting `OCI_SUCCESS_WITH_INFO`. Values `0` (valid), `-1` (`NULL`), and `-2` / `> 0` (truncated) trigger exact truncation `IOException` errors while ignoring benign `ORA-24347` warnings[^oracle-scan][^type-conv].
 - Scans define native binary buffers (`SQLT_INT`, `SQLT_BFLOAT`, `SQLT_BDOUBLE`, `SQLT_DAT`, `SQLT_NUM`, `OCIDateTimeArray`), `SQLT_BIN` for raw/BLOB bytes (preserving trailing `0x00`), and `SQLT_CHR` (`+ SQLCS_NCHAR` before `CHARSET_ID = 873` for national text) for strings, `JSON`, `VECTOR`, `GEOMETRY`, and `oracle_number_as = 'VARCHAR'`[^oracle-scan][^type-conv].
-- `OCI_COMMIT_ON_SUCCESS` auto-commits single statements in `oracle_execute` and fuses commit with the final staged batch in `OracleWriteFinalize`[^oracle-write].
+- `OCI_COMMIT_ON_SUCCESS` auto-commits single statements in `oracle_execute` and fuses commit with the final staged batch in `OracleWriteGlobalState::FinalizeAndCommit`[^oracle-write].
 - `OracleTypeRegistry` (`src/oracle_type_registry.cpp`) maps Oracle types to DuckDB `LogicalType`, and `CheckOCIError` (`src/include/oracle_utils.hpp`) translates OCI failures via `OCIErrorGet` into `duckdb::IOException`[^type-reg][^oci-utils].
 <!-- truth: end -->
 

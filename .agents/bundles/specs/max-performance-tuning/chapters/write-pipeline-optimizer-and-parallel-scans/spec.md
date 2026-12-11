@@ -6,7 +6,7 @@ chapter_id: write-pipeline-optimizer-and-parallel-scans
 title: "Write Pipeline Commit Fusion, DuckDB 2.0 OptimizerExtension, Expanded/Dynamic Pushdown & Parallel AS OF SCN Scans"
 description: "Accelerate batched Oracle INSERTs with cached metadata, off-lock formatting, binary OCIDateTime binds, cross-chunk batching, commit fusion, and async double-buffering; register a DuckDB v2.0.1 OptimizerExtension for LIMIT/TopN/aggregates/DISTINCT; expand complex and dynamic HashJoin filter pushdown; and add snapshot-consistent parallel partition and ROWID-range scans."
 status: draft
-state: planned
+state: completed
 planning_status: complete
 planning_quality: standard
 planning_degraded_reason: null
@@ -16,9 +16,9 @@ replan_trigger: null
 plan_revision: 1
 plan_commit: db141fb
 state_revision: 1
-current_task: write-pipeline-optimizer-and-parallel-scans:t01
+current_task: null
 last_verified_checkpoint: null
-last_reviewed_commit: null
+last_reviewed_commit: 66879cd
 created_at: 2026-12-11T01:56:26Z
 updated_at: 2026-12-11T01:56:26Z
 tags: [oracle, write, optimizer, pushdown, parallel-scan, duckdb]
@@ -222,24 +222,24 @@ This chapter delivers the four execution, write, optimizer, and parallelism leve
 
 ### Step 1: Registry Policy & Expanded/Dynamic Filter Pushdown (parallel, separate files)
 
-- [ ] t01 — Enable binary TIMESTAMP write bind types and TIMESTAMP_TZ/LTZ pushdown in OracleTypeRegistry (tasks/t01-registry-binary-timestamp-writes-and-tz-pushdown.md)
-- [ ] t02 — Expand OraclePushdownComplexFilter (OR, NOT IN, IN<=1000, UTC TIMESTAMP_TZ) and add dynamic filter extractor (tasks/t02-expanded-filter-and-dynamic-join-pushdown.md)
+- [x] [d90772d] t01 — Enable binary TIMESTAMP write bind types and TIMESTAMP_TZ/LTZ pushdown in OracleTypeRegistry (tasks/t01-registry-binary-timestamp-writes-and-tz-pushdown.md)
+- [x] [d90772d] t02 — Expand OraclePushdownComplexFilter (OR, NOT IN, IN<=1000, UTC TIMESTAMP_TZ) and add dynamic filter extractor (tasks/t02-expanded-filter-and-dynamic-join-pushdown.md)
 
 ### Step 2: Write Formatting/Metadata Foundation & Scan Optimizer/Dynamic-Filter Core (parallel after Step 1, separate files)
 
-- [ ] t03 — Add cached write metadata resolution, pre-computed column plans, off-lock UnifiedVectorFormat formatting, and binary OCIDateTime binds (tasks/t03-write-cached-metadata-plans-local-format-and-datetime.md)
-- [ ] t04 — Add OracleBindData pushdown fields, unified SQL assembly, capped prefetch, dynamic join filter wiring, and fallback ExpressionExecutor (tasks/t04-scan-optimizer-sql-assembly-and-dynamic-filter-wire.md)
+- [x] [d90772d] t03 — Add cached write metadata resolution, pre-computed column plans, off-lock UnifiedVectorFormat formatting, and binary OCIDateTime binds (tasks/t03-write-cached-metadata-plans-local-format-and-datetime.md)
+- [x] [d90772d] t04 — Add OracleBindData pushdown fields, unified SQL assembly, capped prefetch, dynamic join filter wiring, and fallback ExpressionExecutor (tasks/t04-scan-optimizer-sql-assembly-and-dynamic-filter-wire.md)
 
 ### Step 3: Write Commit Fusion/Async, OptimizerExtension & Parallel AS OF SCN Scans (parallel after Step 2, separate files)
 
-- [ ] t05 — Add selective column rebind, cross-chunk buffering, final OCI_COMMIT_ON_SUCCESS fusion, and async double-buffered write execute (tasks/t05-write-batching-commit-fusion-and-async-execute.md)
-- [ ] t06 — Implement DuckDB 2.0 OracleOptimizerExtension for static filter lifting, LIMIT, TopN, safe aggregates, and DISTINCT (tasks/t06-duckdb-optimizer-extension-limit-topn-agg-distinct.md)
-- [ ] t07 — Implement snapshot-consistent AS OF SCN parallel partition and ROWID-range scans via OracleScanLocalState and dynamic MaxThreads (tasks/t07-parallel-as-of-scn-partition-and-rowid-scans.md)
+- [x] [d90772d] t05 — Add selective column rebind, cross-chunk buffering, final OCI_COMMIT_ON_SUCCESS fusion, and async double-buffered write execute (tasks/t05-write-batching-commit-fusion-and-async-execute.md)
+- [x] [d90772d] t06 — Implement DuckDB 2.0 OracleOptimizerExtension for static filter lifting, LIMIT, TopN, safe aggregates, and DISTINCT (tasks/t06-duckdb-optimizer-extension-limit-topn-agg-distinct.md)
+- [x] [d90772d] t07 — Implement snapshot-consistent AS OF SCN parallel partition and ROWID-range scans via OracleScanLocalState and dynamic MaxThreads (tasks/t07-parallel-as-of-scn-partition-and-rowid-scans.md)
 
 ### Step 4: Public Entrypoint Plumbing & Insert Local-State Wiring (parallel after Step 3, separate files)
 
-- [ ] t08 — Wire cached PlanInsert column metadata and OracleInsertLocalState off-lock chunk formatting (tasks/t08-plan-insert-cached-metadata-and-local-sink.md)
-- [ ] t09 — Register OracleOptimizerExtension and wire filter_pushdown, supports_pushdown_type, and OracleInitLocal on scans (tasks/t09-wire-optimizer-dynamic-filters-and-parallel-scans.md)
+- [x] [d90772d] t08 — Wire cached PlanInsert column metadata and OracleInsertLocalState off-lock chunk formatting (tasks/t08-plan-insert-cached-metadata-and-local-sink.md)
+- [x] [d90772d] t09 — Register OracleOptimizerExtension and wire filter_pushdown, supports_pushdown_type, and OracleInitLocal on scans (tasks/t09-wire-optimizer-dynamic-filters-and-parallel-scans.md)
 
 - **Chapter Recovery Checkpoint**: `make release && make lint && make test-unit`
 

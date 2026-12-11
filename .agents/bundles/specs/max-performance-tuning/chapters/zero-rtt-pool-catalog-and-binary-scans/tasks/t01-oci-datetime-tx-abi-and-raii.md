@@ -6,7 +6,7 @@ title: "Declare and lazily resolve binary datetime and transaction-state OCI C A
 description: "Add struct OCIDateTime, OCI_ATTR_TRANSACTION_IN_PROGRESS, OCI_DTYPE_TIMESTAMP* constants, and lazy resolution of OCIArrayDescriptorAlloc/Free and OCIDateTime* functions, plus an RAII OCIDateTimeArray wrapper in oracle_utils.hpp."
 worksheet_format: full
 status: draft
-state: pending
+state: completed
 priority: P1
 verification_strategy: behavior_tdd
 depends_on: []
@@ -32,7 +32,7 @@ blocked_reason: null
 unblock_condition: null
 next_step: null
 created_at: 2026-12-11T01:56:26Z
-commit: null
+commit: d90772d
 tags: [oracle, oci, abi, datetime, raii]
 sources:
   - id: oci-api-hdr
@@ -47,6 +47,7 @@ sources:
   - id: adr-001
     resource: repo:.agents/bundles/knowledge/decisions/adr-001-in-tree-oci-c-abi-lazy-loading.md
     title: "ADR-001: In-tree OCI C ABI declarations and lazy runtime dynamic loading"
+completed_at: 2026-12-11T16:19:41Z
 ---
 
 # Declare and lazily resolve binary datetime and transaction-state OCI C ABI symbols and add RAII OCIDateTimeArray
@@ -220,3 +221,6 @@ make test-unit
 ## Notes & Discoveries
 
 - `FP-OCI-04` explicitly permits in-tree C ABI declarations and `reinterpret_cast` function-pointer conversions inside `src/include/oracle_oci_api.hpp` and `src/oracle_oci_api.cpp`.
+- `OCIDateTimeArray::Allocate` includes an overflow check (`count > static_cast<idx_t>(std::numeric_limits<ub4>::max())`) matching `PrepareOCIStatement` before casting `count` to `ub4`.
+- `make lint` fails in the offline sandbox because `duckdb`'s `format-check` tries to install `black==24.*` via pip; verified with `clang-format --dry-run --Werror src/*.cpp src/storage/*.cpp src/include/*.hpp && CCACHE_DISABLE=1 make tidy-check` (0 warnings across all 16 files), `CCACHE_DISABLE=1 make release`, `make test-unit` (17/17 passed), and `ldd build/release/extension/oracle/oracle.duckdb_extension` (zero OCI linkage).
+- Live Instant Client resolution of the six new OCI symbols (`make integration`) is deferred to the chapter integration checkpoint per the test blueprint.

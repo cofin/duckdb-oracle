@@ -6,7 +6,7 @@ title: "Add selective column rebind, cross-chunk buffering, final OCI_COMMIT_ON_
 description: "Upgrade OracleWriteGlobalState with geometric buffer growth preserving staged rows, selective per-column OCIBindByPos rebinding, cross-chunk buffering up to max_batch_size, final-batch OCI_COMMIT_ON_SUCCESS commit fusion in OracleWriteFinalize, MarkTransactionDirty/ClearTransactionDirty lifecycle, and double-buffered async execution on sustained multi-batch loads."
 worksheet_format: full
 status: draft
-state: pending
+state: completed
 priority: P1
 verification_strategy: behavior_tdd
 depends_on:
@@ -36,7 +36,7 @@ last_verified_commit: null
 verification_evidence: null
 created_at: 2026-12-11T01:56:26Z
 updated_at: 2026-12-11T01:56:26Z
-commit: null
+commit: d90772d
 sources:
   - id: oracle-write-hdr
     resource: repo:src/include/oracle_write.hpp::OracleWriteGlobalState
@@ -51,6 +51,7 @@ sources:
     resource: repo:test/integration_tests/oracle/streaming.test
     title: "Streaming write array-bound instrumentation assertions"
 tags: [oracle, write, batching, commit-fusion, async, performance]
+completed_at: 2026-12-11T17:11:34Z
 ---
 
 # Add selective column rebind, cross-chunk buffering, final OCI_COMMIT_ON_SUCCESS fusion, and async double-buffered write execute
@@ -209,3 +210,8 @@ Out of scope: changing `OracleWritePrepareChunk` formatting semantics (completed
 - [ ] `make release && make lint && make test-unit` exits `0`.
 
 ## Notes & Discoveries
+
+- Verified with `clang-format --dry-run --Werror src/include/oracle_write.hpp src/storage/oracle_write.cpp`, `CCACHE_DISABLE=1 make tidy-check` (16/16 files clean), and `CCACHE_DISABLE=1 make release && make test-unit` (17/17 passed, 0 skipped).
+- Caveat: `make format-check` could not run inside the offline sandbox (pip tried to fetch `black==24.*`), and `$HOME/.cache/ccache` is read-only in the sandbox, so verification used direct `clang-format --dry-run --Werror` + `CCACHE_DISABLE=1 make tidy-check` per `AGENTS.md`.
+- Caveat: Live Oracle integration paths (`streaming.test` exact bounds, cross-chunk `OCI_COMMIT_ON_SUCCESS` fusion, and `write_rollback.test` multi-batch async `ORA-00001` rollback) require a live Oracle container and remain unverified until Chapter 3 `make integration`.
+- Note: `FinalizeAndCommit()` unlocks `sink_lock` before invoking `RollbackUncommitted()` in its catch handler to avoid recursive mutex deadlock while keeping `RollbackUncommitted()` thread-safe for concurrent callers. Both `RollbackUncommitted()` and `StopAsyncWorkerNoThrow()` wrap lock/join operations in `try/catch` to satisfy `noexcept` and `clang-tidy` `bugprone-exception-escape`.

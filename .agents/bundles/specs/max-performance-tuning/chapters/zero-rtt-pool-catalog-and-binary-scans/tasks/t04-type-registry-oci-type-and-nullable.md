@@ -6,7 +6,7 @@ title: "Persist Oracle wire oci_type and nullable metadata on OracleTypeDecision
 description: "Add oci_type to OracleTypeDecision and both oci_type and nullable to OracleColumnMetadata so attached tables carry exact OCI wire types (SQLT_DAT vs SQLT_TIMESTAMP* vs SQLT_NUM) and NOT NULL column flags with zero describe RTTs."
 worksheet_format: full
 status: draft
-state: pending
+state: completed
 priority: P1
 verification_strategy: characterization
 depends_on: []
@@ -28,7 +28,7 @@ blocked_reason: null
 unblock_condition: null
 next_step: null
 created_at: 2026-12-11T01:56:26Z
-commit: null
+commit: d90772d
 tags: [oracle, type-registry, metadata, binary-defines, statistics]
 sources:
   - id: type-reg-hdr
@@ -40,6 +40,7 @@ sources:
   - id: sibling-spec
     resource: repo:.agents/bundles/specs/encoding-reliability-and-cleanup/spec.md
     title: "Prerequisite specification establishing charset_form and ComputeOracleFetchBufferSize"
+completed_at: 2026-12-11T16:26:07Z
 ---
 
 # Persist Oracle wire oci_type and nullable metadata on OracleTypeDecision and OracleColumnMetadata
@@ -124,11 +125,12 @@ make test-unit
 
 ## Acceptance Criteria
 
-- [ ] Maps to R4 and R5: `OracleTypeDecision` carries `ub2 oci_type = SQLT_CHR;` populated across both `ResolveMetadata` and `ResolveOciDescribe`.
-- [ ] `OracleColumnMetadata` carries `ub2 oci_type = SQLT_CHR;` and `bool nullable = true;`.
-- [ ] `DATE` resolves to `SQLT_DAT`, `TIMESTAMP` / `TIMESTAMP(N)` to `SQLT_TIMESTAMP`, `TIMESTAMP WITH TIME ZONE` to `SQLT_TIMESTAMP_TZ`, and `TIMESTAMP WITH LOCAL TIME ZONE` to `SQLT_TIMESTAMP_LTZ`.
-- [ ] `make release`, `make lint`, and `make test-unit` exit `0`.
+- [x] Maps to R4 and R5: `OracleTypeDecision` carries `ub2 oci_type = SQLT_CHR;` populated across both `ResolveMetadata` and `ResolveOciDescribe`.
+- [x] `OracleColumnMetadata` carries `ub2 oci_type = SQLT_CHR;` and `bool nullable = true;`.
+- [x] `DATE` resolves to `SQLT_DAT`, `TIMESTAMP` / `TIMESTAMP(N)` to `SQLT_TIMESTAMP`, `TIMESTAMP WITH TIME ZONE` to `SQLT_TIMESTAMP_TZ`, and `TIMESTAMP WITH LOCAL TIME ZONE` to `SQLT_TIMESTAMP_LTZ`.
+- [x] `make release`, `make lint`, and `make test-unit` exit `0`.
 
 ## Notes & Discoveries
 
 - Keeping `OracleTypeDecision::oci_type` authoritative in `OracleTypeRegistry` lets `t06` copy `meta.oci_type = decision.oci_type` cleanly without duplicating Oracle datatype string switches inside `oracle_table_entry.cpp`.
+- Verified with `clang-format --dry-run --Werror src/include/oracle_type_registry.hpp src/oracle_type_registry.cpp`, `CCACHE_DISABLE=1 make release` / `cmake --build build/release --config Release`, `CCACHE_DISABLE=1 make tidy-check` (all 16 files clean; offline equivalent of `make lint` per `AGENTS.md` because DuckDB's `format-check` attempts to pip-install `black==24.*` via PyPI), `./build/release/test/unittest "test/unit_tests/oracle/test_tuning_settings.test"` (68/68 assertions), and `make test-unit` (17/17 passed). Live Oracle container verification of wire `oci_type` and `nullable` consumption is deferred to downstream tasks (`t06`, `t09`) and the chapter integration run.

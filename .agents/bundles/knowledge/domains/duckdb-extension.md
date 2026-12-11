@@ -11,8 +11,8 @@ generated:
   at: 2026-11-07T17:36:00Z
 verified:
   - by: agent:bb-learn
-    at: 2026-12-11T17:55:00Z
-    commit: 4980576
+    at: 2026-12-11T19:45:00Z
+    commit: 66879cd
 sources:
   - id: oracle-scan
     resource: repo:src/oracle_scan.cpp::OracleQueryFunction
@@ -33,7 +33,7 @@ sources:
     resource: repo:src/storage/oracle_write.cpp::OracleWriteSinkFormatted
     title: Formatted write staging, cross-chunk buffering, and double-buffered async execution
   - id: oracle-write-finalize
-    resource: repo:src/storage/oracle_write.cpp::OracleWriteFinalize
+    resource: repo:src/storage/oracle_write.cpp::OracleWriteGlobalState::FinalizeAndCommit
     title: Final-batch OCI_COMMIT_ON_SUCCESS fusion and statement-atomic rollback
   - id: oracle-pushdown
     resource: repo:src/oracle_pushdown.cpp::OraclePushdownComplexFilter
@@ -44,7 +44,7 @@ sources:
 
 <!-- truth: start -->
 - Always call `output.SetChildCardinality(row_count)` (never `SetCardinalityUnsafe(row_count)`) after mutating flat vectors via `FlatVector::GetDataMutable`, `FlatVector::SetNull`, or `StringVector::AddString`, because DuckDB `v2.0.1` `VectorOperations::IsNull` reads each `VectorBuffer`'s `v_size`[^oracle-scan][^oracle-insert].
-- Use `FlatVector::GetDataMutable<T>`, `FlatVector::ValidityMutable`, `FlatVector::SetNull`, and `ListVector::GetEntryMutable` for writable access. Use `col.ToUnifiedFormat(vdata)` in `OracleWritePrepareChunk` before `OracleWriteSinkFormatted` and `OracleWriteFinalize`[^oracle-write-sink][^oracle-write-finalize].
+- Use `FlatVector::GetDataMutable<T>`, `FlatVector::ValidityMutable`, `FlatVector::SetNull`, and `ListVector::GetChildMutable` for writable access. Use `col.ToUnifiedFormat(vdata)` in `OracleWritePrepareChunk` before `OracleWriteSinkFormatted` and `OracleWriteGlobalState::FinalizeAndCommit`[^oracle-write-sink][^oracle-write-finalize].
 - Use `duckdb::Identifier` in `table_function_bind_t` (`vector<Identifier> &names`) and `Catalog::GetDefaultSchema()` (`optional<Identifier>`). Read `Expression` nodes through `GetExpressionClass()`, `GetExpressionType()`, `GetReturnType()`, and `GetAlias()`[^oracle-pushdown].
 - Wire `oracle_scan` and `OracleTableEntry::GetScanFunction` with `projection_pushdown = true`, `filter_pushdown = true`, `filter_prune = false`, `supports_pushdown_type = OracleSupportsPushdownType`, `TableFunctionInitialization::INITIALIZE_ON_EXECUTE`, `pushdown_complex_filter = OraclePushdownComplexFilter`, `OracleInitLocal`, and `RegisterOracleOptimizerExtension`[^oracle-functions][^oracle-local][^oracle-optimizer][^oracle-pushdown].
 <!-- truth: end -->
@@ -67,7 +67,7 @@ DuckDB (`v2.0.1`) runs queries using a vectorized Morsel-driven pipeline that pr
 +-----------------------------------------------------------------------------------+
 | Vector 2 (LogicalType::LIST(FLOAT), VectorBufferType::LIST_BUFFER, v_size = N)    |
 | - DataBuffer: [list_entry_t, ...] (offset + length pairs)                         |
-| - ChildVector: Vector of LogicalType::FLOAT (ListVector::GetEntryMutable)         |
+| - ChildVector: Vector of LogicalType::FLOAT (ListVector::GetChildMutable)         |
 +-----------------------------------------------------------------------------------+
 ```
 
@@ -79,8 +79,8 @@ DuckDB (`v2.0.1`) runs queries using a vectorized Morsel-driven pipeline that pr
    - `OracleQueryFunction` (`src/oracle_scan.cpp`) and `PhysicalOracleInsert::GetDataInternal` (`src/storage/oracle_insert.cpp`) must call `output.SetChildCardinality(row_count)` so every flat or constant child vector updates its `v_size`.
 
 2. **Const vs Mutable Vector Access (`v2.0.1`)**:
-   - Read-only access uses `FlatVector::GetData<T>(const Vector &)`, `FlatVector::Validity(const Vector &)`, and `ListVector::GetEntry(const Vector &)`.
-   - Writable access requires `FlatVector::GetDataMutable<T>(Vector &)`, `FlatVector::ValidityMutable(Vector &)`, `FlatVector::SetNull(Vector &, idx_t, bool)`, and `ListVector::GetEntryMutable(Vector &)`.
+   - Read-only access uses `FlatVector::GetData<T>(const Vector &)`, `FlatVector::Validity(const Vector &)`, and `ListVector::GetChild(const Vector &)`.
+   - Writable access requires `FlatVector::GetDataMutable<T>(Vector &)`, `FlatVector::ValidityMutable(Vector &)`, `FlatVector::SetNull(Vector &, idx_t, bool)`, and `ListVector::GetChildMutable(Vector &)`.
    - Temporary vectors constructed for casting or intermediate evaluation use `VectorDataInitialization::UNINITIALIZED`:
      ```cpp
      Vector varchar_vec(LogicalType::VARCHAR, VectorDataInitialization::UNINITIALIZED);
@@ -88,7 +88,7 @@ DuckDB (`v2.0.1`) runs queries using a vectorized Morsel-driven pipeline that pr
 
 3. **`UnifiedVectorFormat` & Two-Stage Sink Writes**[^oracle-write-sink][^oracle-write-finalize]:
    - Physical sink inputs may arrive as `FLAT_VECTOR`, `CONSTANT_VECTOR`, or `DICTIONARY_VECTOR`.
-   - `PhysicalOracleInsert::Sink` calls `col.ToUnifiedFormat(lstate.unified_formats[col_idx])` off-lock inside `OracleWritePrepareChunk`, then stages buffered rows in `OracleWriteSinkFormatted` and commits via `OracleWriteFinalize` (fusing `OCI_COMMIT_ON_SUCCESS` on the final batch).
+   - `PhysicalOracleInsert::Sink` calls `col.ToUnifiedFormat(lstate.unified_formats[col_idx])` inside `OracleWritePrepareChunk`, then stages buffered rows in `OracleWriteSinkFormatted` and commits via `OracleWriteGlobalState::FinalizeAndCommit` (fusing `OCI_COMMIT_ON_SUCCESS` on the final batch).
 
 4. **`string_t` Inlining & Zero-Copy Byte Spans**:
    - Strings up to 12 bytes live inline inside the 16-byte `string_t` struct. Longer strings store a 4-byte length, 4-byte prefix, and 8-byte pointer into the vector's `StringHeap`.
