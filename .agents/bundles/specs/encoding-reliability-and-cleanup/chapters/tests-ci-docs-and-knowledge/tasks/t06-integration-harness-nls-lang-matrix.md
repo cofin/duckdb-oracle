@@ -6,7 +6,7 @@ title: "Integration Harness Cleanup & Dual NLS_LANG Encoding Verification"
 description: "Remove LEGACY_INTEGRATION_TEMP_TEST_FILE from scripts/test_integration.sh and add env -u NLS_LANG and NLS_LANG=POLISH_POLAND.EE8MSWIN1250 verification runs for the UTF-8 encoding, pushdown, and write tests."
 status: draft
 worksheet_format: compact
-state: pending
+state: completed
 priority: P1
 verification_strategy: integration_acceptance
 depends_on:
@@ -35,7 +35,7 @@ generated:
   by: "agent:bb-planner"
   at: "2026-12-11T01:16:07Z"
 created_at: "2026-12-11T01:16:07Z"
-commit: null
+commit: 304f0bd
 tags: [oracle, encoding, nls-lang, harness, testing]
 sources:
   - id: test-harness
@@ -44,6 +44,7 @@ sources:
   - id: research-audit
     resource: "repo:.agents/bundles/research/encoding-and-codebase-audit_20261211.md"
     title: "Issue #50 NLS_LANG verification and legacy temp test cleanup audit"
+completed_at: 2026-12-11T15:52:58Z
 ---
 
 # Integration Harness Cleanup & Dual `NLS_LANG` Encoding Verification

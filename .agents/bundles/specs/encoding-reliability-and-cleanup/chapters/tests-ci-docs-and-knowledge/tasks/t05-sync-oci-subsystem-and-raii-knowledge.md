@@ -6,7 +6,7 @@ title: "Sync OCI Subsystem, RAII Statement & Community Extension Knowledge"
 description: "Update oracle-oci-subsystem.md, oci-raii-handles.md, and community-extensions.md to reflect EnsureOCILoaded, OCIEnvNlsCreate(873, 873), OCI_STMT_CACHE + PrepareOCIStatement, checkout attr sync, 30s idle OCIPing, and 23 OCI symbols."
 status: draft
 worksheet_format: compact
-state: pending
+state: completed
 priority: P2
 verification_strategy: documentation_validation
 depends_on: []
@@ -37,7 +37,7 @@ generated:
   by: "agent:bb-planner"
   at: "2026-12-11T01:16:07Z"
 created_at: "2026-12-11T01:16:07Z"
-commit: null
+commit: 304f0bd
 tags: [okf, oracle, oci, raii, knowledge]
 sources:
   - id: oci-subsys-kb
@@ -55,6 +55,7 @@ sources:
   - id: conn-mgr-cpp
     resource: "repo:src/oracle_connection_manager.cpp::OracleContext::~OracleContext"
     title: "OCI handle teardown and connection pool implementation"
+completed_at: 2026-12-11T05:23:46Z
 ---
 
 # Sync OCI Subsystem, RAII Statement & Community Extension Knowledge

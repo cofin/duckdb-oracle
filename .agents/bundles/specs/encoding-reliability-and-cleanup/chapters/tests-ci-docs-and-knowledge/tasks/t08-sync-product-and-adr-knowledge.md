@@ -6,7 +6,7 @@ title: "Sync Product Docs, Extension Architecture & ADR-001 URIs"
 description: "Fix dead OCIInitClient URIs and stale filter_prune or OCIEnvCreate claims in product.md, duckdb-extension-architecture.md, and adr-001-in-tree-oci-c-abi-lazy-loading.md."
 status: draft
 worksheet_format: compact
-state: pending
+state: completed
 priority: P2
 verification_strategy: documentation_validation
 depends_on: []
@@ -32,7 +32,7 @@ generated:
   by: "agent:bb-planner"
   at: "2026-12-11T02:35:00Z"
 created_at: "2026-12-11T02:35:00Z"
-commit: null
+commit: 304f0bd
 tags: [okf, docs, architecture, adr]
 sources:
   - id: product-doc
@@ -44,6 +44,7 @@ sources:
   - id: adr-001
     resource: "repo:.agents/bundles/knowledge/decisions/adr-001-in-tree-oci-c-abi-lazy-loading.md"
     title: "ADR-001 in-tree OCI C ABI lazy loading"
+completed_at: 2026-12-11T05:28:22Z
 ---
 
 # Sync Product Docs, Extension Architecture & ADR-001 URIs

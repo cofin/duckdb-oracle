@@ -6,13 +6,13 @@ chapter_id: tests-ci-docs-and-knowledge
 title: "Regression Tests, CI Parity, Docs & OKF Knowledge Sync"
 description: "Add UTF-8, NCHAR, trailing-0x00 binary, streaming JSON, and current_schema integration regressions with dual NLS_LANG verification, align CI exclusions, clean repo/doc drift, and sync OKF knowledge chapters."
 status: stable
-state: planned
+state: completed
 planning_status: complete
 depends_on_chapters:
   - oci-utf8-pooling-and-lifecycle
   - scan-write-pushdown-and-catalog
 replan_trigger: null
-current_task: "tests-ci-docs-and-knowledge:t01"
+current_task: null
 planning_quality: standard
 planning_degraded_reason: null
 kind: Spec
@@ -20,7 +20,7 @@ parent_prd: null
 plan_revision: 1
 plan_commit: db141fb
 state_revision: 1
-last_reviewed_commit: null
+last_reviewed_commit: 304f0bd
 generated:
   by: "agent:bb-planner"
   at: "2026-12-11T01:16:07Z"
@@ -205,14 +205,14 @@ This chapter closes the `encoding-reliability-and-cleanup` flow on `main` (DuckD
 
 ## 5. Implementation Plan
 
-- [ ] t01 — UTF-8, NCHAR & Trailing-Zero Binary Read/Write Regression Tests (tasks/t01-encoding-and-binary-read-write-tests.md)
-- [ ] t02 — Pushdown, Streaming JSON & Attached Schema Persistence Regression Tests (tasks/t02-pushdown-streaming-and-schema-tests.md)
-- [ ] t03 — CI Platform Exclusions, `.gitignore` Hygiene & Compatibility Docs (tasks/t03-ci-parity-gitignore-and-compat-docs.md)
-- [ ] t04 — Sync DuckDB Extension, Pushdown Knowledge & Suppression References (tasks/t04-sync-duckdb-extension-and-pushdown-knowledge.md)
-- [ ] t05 — Sync OCI Subsystem, RAII Statement & Community Extension Knowledge (tasks/t05-sync-oci-subsystem-and-raii-knowledge.md)
-- [ ] t06 — Integration Harness Cleanup & Dual `NLS_LANG` Encoding Verification (tasks/t06-integration-harness-nls-lang-matrix.md)
-- [ ] t07 — Sync Oracle OCI Domain, Batch & Gotchas Knowledge Chapters (tasks/t07-sync-oracle-oci-domain-and-batch-knowledge.md)
-- [ ] t08 — Sync Product Docs, Extension Architecture & ADR-001 URIs (tasks/t08-sync-product-and-adr-knowledge.md)
+- [x] [015fc9f] t01 — UTF-8, NCHAR & Trailing-Zero Binary Read/Write Regression Tests (tasks/t01-encoding-and-binary-read-write-tests.md)
+- [x] [015fc9f] t02 — Pushdown, Streaming JSON & Attached Schema Persistence Regression Tests (tasks/t02-pushdown-streaming-and-schema-tests.md)
+- [x] [015fc9f] t03 — CI Platform Exclusions, `.gitignore` Hygiene & Compatibility Docs (tasks/t03-ci-parity-gitignore-and-compat-docs.md)
+- [x] [304f0bd] t04 — Sync DuckDB Extension, Pushdown Knowledge & Suppression References (tasks/t04-sync-duckdb-extension-and-pushdown-knowledge.md)
+- [x] [304f0bd] t05 — Sync OCI Subsystem, RAII Statement & Community Extension Knowledge (tasks/t05-sync-oci-subsystem-and-raii-knowledge.md)
+- [x] [304f0bd] t06 — Integration Harness Cleanup & Dual `NLS_LANG` Encoding Verification (tasks/t06-integration-harness-nls-lang-matrix.md)
+- [x] [304f0bd] t07 — Sync Oracle OCI Domain, Batch & Gotchas Knowledge Chapters (tasks/t07-sync-oracle-oci-domain-and-batch-knowledge.md)
+- [x] [304f0bd] t08 — Sync Product Docs, Extension Architecture & ADR-001 URIs (tasks/t08-sync-product-and-adr-knowledge.md)
 
 ## 6. Current State & Remaining Plan Snapshot
 

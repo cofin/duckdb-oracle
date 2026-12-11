@@ -6,7 +6,7 @@ title: "Add RAII statement-cache helpers, cached OracleDebugEnabled, and O(N) Ha
 description: "Introduce OCIStmtReleaseDeleter, OCIStmtPtr, PrepareOCIStatement, thread-safe one-time cached OracleDebugEnabled, and unordered_set-backed HasDuplicateColumnNames in src/include/oracle_utils.hpp."
 worksheet_format: full
 status: draft
-state: pending
+state: completed
 priority: P1
 verification_strategy: characterization
 depends_on: ["oci-utf8-pooling-and-lifecycle:t01"]
@@ -27,7 +27,7 @@ blocked_reason: null
 unblock_condition: null
 next_step: null
 created_at: 2026-12-11T01:16:07Z
-commit: null
+commit: 015fc9f
 tags: [oracle, oci, raii, concurrency, performance]
 sources:
   - id: oracle-utils
@@ -36,6 +36,7 @@ sources:
   - id: oci-api-hdr
     resource: repo:src/include/oracle_oci_api.hpp
     title: "OCIStmtPrepare2, OCIStmtRelease, and OCI_STRLS_CACHE_DELETE declarations"
+completed_at: 2026-12-11T04:38:28Z
 ---
 
 # Add RAII statement-cache helpers, cached OracleDebugEnabled, and O(N) HasDuplicateColumnNames

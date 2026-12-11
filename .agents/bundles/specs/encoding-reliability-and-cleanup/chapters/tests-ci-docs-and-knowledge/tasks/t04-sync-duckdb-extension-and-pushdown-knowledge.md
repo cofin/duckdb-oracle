@@ -6,7 +6,7 @@ title: "Sync DuckDB Extension, Pushdown Knowledge & Suppression References"
 description: "Synchronize drifted DuckDB extension and pushdown OKF knowledge chapters and update FP-DDB-01 suppression wording while preserving FP-DDB-01..FP-DDB-05 and SetChildCardinality invariants."
 status: draft
 worksheet_format: compact
-state: pending
+state: completed
 priority: P2
 verification_strategy: documentation_validation
 depends_on: []
@@ -37,7 +37,7 @@ generated:
   by: "agent:bb-planner"
   at: "2026-12-11T01:16:07Z"
 created_at: "2026-12-11T01:16:07Z"
-commit: null
+commit: 304f0bd
 tags: [okf, duckdb, pushdown, docs, knowledge]
 sources:
   - id: duckdb-ext-kb
@@ -55,6 +55,7 @@ sources:
   - id: pushdown-cpp
     resource: "repo:src/oracle_pushdown.cpp::OraclePushdownComplexFilter"
     title: "Live complex filter pushdown implementation"
+completed_at: 2026-12-11T05:19:48Z
 ---
 
 # Sync DuckDB Extension, Pushdown Knowledge & Suppression References

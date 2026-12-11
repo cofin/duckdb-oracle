@@ -6,7 +6,7 @@ title: "Fix catalog version fallback, ATTACH current_schema persistence, registr
 description: "Isolate V$INSTANCE from PRODUCT_COMPONENT_VERSION in DetectOracleVersionInternal without caching transient errors, preserve ATTACH-pinned configured_current_schema across ClearCaches, prune expired registry weak_ptrs, and remove dead oracle_current_schema insert."
 worksheet_format: full
 status: draft
-state: pending
+state: completed
 priority: P1
 verification_strategy: regression_tdd
 depends_on: []
@@ -36,7 +36,7 @@ last_verified_commit: null
 verification_evidence: null
 created_at: 2026-12-11T01:16:07Z
 updated_at: 2026-12-11T01:16:07Z
-commit: null
+commit: 015fc9f
 sources:
   - id: catalog-hdr
     resource: repo:src/include/oracle_catalog_state.hpp::OracleCatalogState
@@ -51,6 +51,7 @@ sources:
     resource: repo:.agents/bundles/research/encoding-and-codebase-audit_20261211.md
     title: "Issue #50 Character Encoding, Sibling Bugs, Performance & Release Audit"
 tags: [oracle, catalog, version-detection, schema, settings]
+completed_at: 2026-12-11T04:51:23Z
 ---
 
 # Fix catalog version fallback, ATTACH current_schema persistence, registry pruning, and dead attach key
@@ -126,10 +127,15 @@ Out of scope: adding `OracleSettings::operator==` in `src/include/oracle_setting
 
 ## Acceptance Criteria
 
-- [ ] Maps to R11: `V$INSTANCE` and `PRODUCT_COMPONENT_VERSION` run in separate `try/catch` blocks inside `DetectOracleVersionInternal`, and `version_detected` stays `false` when both throw.
-- [ ] `OracleCatalogState::ClearCaches()` restores `configured_current_schema` instead of clearing `ATTACH`-pinned schema overrides.
-- [ ] `OracleCatalogState::Register()` prunes expired `weak_ptr` entries from both `Registry()` and `AliasRegistry()`.
-- [ ] Dead `"oracle_current_schema"` insert is removed from `ApplyAttachOptions` in `src/oracle_settings.cpp`, and `test/integration_tests/oracle/streaming.test:190-195` asserts `query I` (`64000`) for the 64000-byte JSON row.
-- [ ] `make release && make lint && make test-unit` exits `0`.
+- [x] Maps to R11: `V$INSTANCE` and `PRODUCT_COMPONENT_VERSION` run in separate `try/catch` blocks inside `DetectOracleVersionInternal`, and `version_detected` stays `false` when both throw.
+- [x] `OracleCatalogState::ClearCaches()` restores `configured_current_schema` instead of clearing `ATTACH`-pinned schema overrides.
+- [x] `OracleCatalogState::Register()` prunes expired `weak_ptr` entries from both `Registry()` and `AliasRegistry()`.
+- [x] Dead `"oracle_current_schema"` insert is removed from `ApplyAttachOptions` in `src/oracle_settings.cpp`, and `test/integration_tests/oracle/streaming.test:190-195` asserts `query I` (`64000`) for the 64000-byte JSON row.
+- [x] `make release && make lint && make test-unit` exits `0` (offline `clang-format --dry-run --Werror` + `make tidy-check` used for lint).
 
 ## Notes & Discoveries
+
+- `make lint` calls DuckDB's `format-check` target which tries to install `black==24.*` into a venv via pip (fails offline/sandboxed). Verified formatting directly with `clang-format --dry-run --Werror src/include/oracle_catalog_state.hpp src/storage/oracle_catalog.cpp src/oracle_settings.cpp` and static analysis via `CCACHE_DISABLE=1 make tidy-check` (0 diagnostics across all 16 files).
+- Built with `CCACHE_DISABLE=1 make release` (host `~/.cache/ccache` is read-only inside the sandbox).
+- Verified `./build/release/test/unittest "test/unit_tests/oracle/test_schema_resolution.test"` (25 assertions passed) and `make test-unit` (17/17 unit tests passed).
+- Live Oracle 23ai verification of `test/integration_tests/oracle/streaming.test:190-195` (`64000` JSON payload) and `ATTACH current_schema` persistence across `oracle_clear_cache()` is deferred to the containerized `make integration` run.

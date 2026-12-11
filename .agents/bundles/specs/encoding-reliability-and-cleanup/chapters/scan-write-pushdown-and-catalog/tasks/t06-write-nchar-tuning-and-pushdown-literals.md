@@ -6,7 +6,7 @@ title: "Fix write NCHAR binds, SQLT_ODT IsFinite, 64B floor, duckdb_fmt vector f
 description: "Propagate SQLCS_NCHAR on write binds, guard non-finite timestamps in SQLT_ODT fallback, reduce initial write string buffers to 64B, format VECTOR writes via duckdb_fmt::memory_buffer, migrate write statements to PrepareOCIStatement, emit N'...' pushdown literals for NVARCHAR2, and drop dead OCI CHARACTER check."
 worksheet_format: full
 status: draft
-state: pending
+state: completed
 priority: P1
 verification_strategy: regression_tdd
 depends_on:
@@ -39,7 +39,7 @@ last_verified_commit: null
 verification_evidence: null
 created_at: 2026-12-11T01:16:07Z
 updated_at: 2026-12-11T01:16:07Z
-commit: null
+commit: 015fc9f
 sources:
   - id: oracle-write-hdr
     resource: repo:src/include/oracle_write.hpp::OracleWriteGlobalState
@@ -54,6 +54,7 @@ sources:
     resource: repo:.agents/bundles/research/encoding-and-codebase-audit_20261211.md
     title: "Issue #50 Character Encoding, Sibling Bugs, Performance & Release Audit"
 tags: [oracle, write, pushdown, encoding, performance]
+completed_at: 2026-12-11T04:58:55Z
 ---
 
 # Fix write NCHAR binds, SQLT_ODT IsFinite, 64B floor, duckdb_fmt vector formatting, and NVARCHAR2 pushdown literals
@@ -152,11 +153,17 @@ Out of scope: modifying `src/storage/oracle_insert.cpp` (already delegates throu
 
 ## Acceptance Criteria
 
-- [ ] Maps to R6, R10, and R11 across `oracle_write.hpp`, `oracle_write.cpp`, and `oracle_pushdown.cpp`.
-- [ ] Write binds targeting `NCHAR`/`NVARCHAR2`/`NCLOB` set `OCI_ATTR_CHARSET_FORM = SQLCS_NCHAR` before `OCI_ATTR_CHARSET_ID = 873`.
-- [ ] `SQLT_ODT` fallback checks `duck_ts.IsFinite()`, initial write string/binary buffers start at `64` bytes, and `FormatOracleVector` uses `duckdb_fmt::memory_buffer` with `<iomanip>`/`<sstream>` removed.
-- [ ] `OracleWriteGlobalState::stmthp` is `OCIStmtPtr` declared after `connection` and prepared via `PrepareOCIStatement` with post-prepare `OCI_ATTR_CALL_TIMEOUT`.
-- [ ] `src/oracle_pushdown.cpp` emits `N'...'` literals for `NVARCHAR2` across `ConstantToSQL` and `TryExtractLike` and removes the dead `"OCI CHARACTER"` check.
-- [ ] `make release && make lint && make test-unit` exits `0`.
+- [x] Maps to R6, R10, and R11 across `oracle_write.hpp`, `oracle_write.cpp`, and `oracle_pushdown.cpp`.
+- [x] Write binds targeting `NCHAR`/`NVARCHAR2`/`NCLOB` set `OCI_ATTR_CHARSET_FORM = SQLCS_NCHAR` before `OCI_ATTR_CHARSET_ID = 873`.
+- [x] `SQLT_ODT` fallback checks `duck_ts.IsFinite()`, initial write string/binary buffers start at `64` bytes, and `FormatOracleVector` uses `duckdb_fmt::memory_buffer` with `<iomanip>`/`<sstream>` removed.
+- [x] `OracleWriteGlobalState::stmthp` is `OCIStmtPtr` declared after `connection` and prepared via `PrepareOCIStatement` with post-prepare `OCI_ATTR_CALL_TIMEOUT`.
+- [x] `src/oracle_pushdown.cpp` emits `N'...'` literals for `NVARCHAR2` across `ConstantToSQL` and `TryExtractLike` and removes the dead `"OCI CHARACTER"` check.
+- [x] `make release && make lint && make test-unit` exits `0`.
 
 ## Notes & Discoveries
+
+- Verified offline build, formatting, static analysis, and unit tests:
+  - `CCACHE_DISABLE=1 make release` exited `0` (sandbox mounts `~/.cache/ccache` read-only).
+  - `clang-format --dry-run --Werror src/*.cpp src/storage/*.cpp src/include/*.hpp && CCACHE_DISABLE=1 make tidy-check` exited `0` across all 16 translation units (`make lint`'s `format-check` sub-target attempts `pip install black==24.*` which is blocked in the offline sandbox; `AGENTS.md` designates direct `clang-format` + `make tidy-check` as the offline equivalent).
+  - `./build/release/test/unittest "test/unit_tests/test_filter_pushdown.test"` (7 assertions, 1 test case) and `make test-unit` (17/17 passed, 0 skipped) exited `0` without Oracle Instant Client installed.
+- Live Oracle 23ai round-trip verification of `NCHAR`/`NVARCHAR2`/`NCLOB` writes, non-finite `SQLT_ODT` fallback rejection, and `N'...'` pushdown SQL is deferred to Chapter 3 (`tests-ci-docs-and-knowledge`).

@@ -6,7 +6,7 @@ title: "Propagate NCHAR charset form and unify fetch buffer sizing in OracleType
 description: "Carry SQLCS_NCHAR across OracleTypeMetadata, OracleTypeDecision, and OracleColumnMetadata, preserve NCHAR/NVARCHAR2/NCLOB in ResolveMetadata and ResolveOciDescribe, and implement ComputeOracleFetchBufferSize."
 worksheet_format: full
 status: draft
-state: pending
+state: completed
 priority: P1
 verification_strategy: regression_tdd
 depends_on: []
@@ -33,7 +33,7 @@ last_verified_commit: null
 verification_evidence: null
 created_at: 2026-12-11T01:16:07Z
 updated_at: 2026-12-11T01:16:07Z
-commit: null
+commit: 015fc9f
 sources:
   - id: type-reg-hdr
     resource: repo:src/include/oracle_type_registry.hpp::OracleTypeRegistry
@@ -45,6 +45,7 @@ sources:
     resource: repo:.agents/bundles/research/encoding-and-codebase-audit_20261211.md
     title: "Issue #50 Character Encoding, Sibling Bugs, Performance & Release Audit"
 tags: [oracle, oci, encoding, type-registry, buffer-sizing]
+completed_at: 2026-12-11T04:50:57Z
 ---
 
 # Propagate NCHAR charset form and unify fetch buffer sizing in OracleTypeRegistry
@@ -126,3 +127,7 @@ Out of scope: modifying `OracleBindData`, `src/oracle_scan.cpp`, `src/oracle_con
 - [ ] `make release && make lint && make test-unit` exits `0`.
 
 ## Notes & Discoveries
+
+- Verified offline build and unit tests with `CCACHE_DISABLE=1 make release && make test-unit` (`17 passed, 0 skipped`, `CCACHE_DISABLE=1` required in sandbox where `~/.cache/ccache` is read-only).
+- `make lint` failed offline in `duckdb` `format_venv` (`pip` cannot install `black==24.*` under the offline proxy); verified formatting and static analysis directly via `clang-format --dry-run --Werror src/include/oracle_type_registry.hpp src/oracle_type_registry.cpp` (exit `0`) and `CCACHE_DISABLE=1 make tidy-check` (exit `0`, 16/16 files clean).
+- End-to-end live Oracle NCHAR/NVARCHAR2/NCLOB and buffer sizing validation awaits downstream consumer wiring in Chapter 2 and the Chapter 3 live integration suite.

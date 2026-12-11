@@ -6,7 +6,7 @@ title: "Internalize OracleBindInternal in oracle_scan.cpp and drop dead paramete
 description: "Remove OracleBindInternal and unused OracleCatalogState forward declaration from oracle_table_function.hpp, move OracleBindInternal into oracle_scan.cpp anonymous namespace, and drop permanently dead bind_data_ptr, state, and reject_bare_identifier parameters once t07 removes the sole external caller."
 worksheet_format: compact
 status: draft
-state: pending
+state: completed
 priority: P2
 verification_strategy: characterization
 depends_on:
@@ -34,7 +34,7 @@ last_verified_commit: null
 verification_evidence: null
 created_at: 2026-12-11T02:02:00Z
 updated_at: 2026-12-11T02:02:00Z
-commit: null
+commit: 015fc9f
 sources:
   - id: table-func-hdr
     resource: repo:src/include/oracle_table_function.hpp::OracleBindInternal
@@ -46,6 +46,7 @@ sources:
     resource: repo:src/storage/oracle_table_entry.cpp::OracleTableEntry::GetScanFunction
     title: "External caller removed in t07"
 tags: [oracle, scan, cleanup, linkage-hygiene]
+completed_at: 2026-12-11T05:10:49Z
 ---
 
 # Internalize OracleBindInternal in oracle_scan.cpp and drop dead parameters

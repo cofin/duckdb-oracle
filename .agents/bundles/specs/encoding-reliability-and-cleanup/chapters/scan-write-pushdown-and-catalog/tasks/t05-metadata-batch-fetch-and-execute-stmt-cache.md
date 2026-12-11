@@ -6,7 +6,7 @@ title: "Batch-fetch metadata rows with SQLT_CHR/SQLCS_NCHAR and migrate metadata
 description: "Update QueryWithStringBinds to fetch 64 rows per OCIStmtFetch2 with SQLT_CHR, SQLCS_NCHAR, and JSON/VECTOR 65535B caps, and migrate both QueryWithStringBinds and OracleExecuteFunction to PrepareOCIStatement with DDL cache eviction."
 worksheet_format: full
 status: draft
-state: pending
+state: completed
 priority: P1
 verification_strategy: regression_tdd
 depends_on:
@@ -35,7 +35,7 @@ last_verified_commit: null
 verification_evidence: null
 created_at: 2026-12-11T01:16:07Z
 updated_at: 2026-12-11T01:16:07Z
-commit: null
+commit: 015fc9f
 sources:
   - id: oracle-conn-hdr
     resource: repo:src/include/oracle_connection.hpp::OracleConnection
@@ -50,6 +50,7 @@ sources:
     resource: repo:.agents/bundles/research/encoding-and-codebase-audit_20261211.md
     title: "Issue #50 Character Encoding, Sibling Bugs, Performance & Release Audit"
 tags: [oracle, metadata, encoding, batch-fetch, statement-cache]
+completed_at: 2026-12-11T04:59:02Z
 ---
 
 # Batch-fetch metadata rows with SQLT_CHR/SQLCS_NCHAR and migrate metadata and oracle_execute to PrepareOCIStatement
@@ -137,3 +138,8 @@ Out of scope: migrating `src/oracle_scan.cpp` (`t04`), `src/storage/oracle_write
 - [ ] `make release && make lint && make test-unit` exits `0`.
 
 ## Notes & Discoveries
+
+- Verified formatting with `clang-format --dry-run --Werror src/include/oracle_connection.hpp src/oracle_connection.cpp src/oracle_functions.cpp` (exit 0) and `clang-tidy` against `build/tidy` on `src/oracle_connection.cpp` and `src/oracle_functions.cpp` with header filter `src/include/oracle_connection.hpp` (exit 0).
+- `make lint` invokes `duckdb/Makefile`'s `format_venv` which attempts to install `black==24.*` via pip and fails in the offline sandbox; direct `clang-format` + `clang-tidy` verification was used per `AGENTS.md`.
+- `make release` required `CCACHE_DISABLE=1` inside the sandbox because `~/.cache/ccache` is mounted read-only; both `test/unit_tests/test_execute_failures.test` (4 assertions) and `make test-unit` (17/17 passed, 0 skipped) exited `0`.
+- Live Oracle 23ai container verification of 64-row partial/full metadata batch fetches and `OCI_STRLS_CACHE_DELETE` DDL/SELECT statement cache eviction is deferred to Chapter 3 integration tests (`make integration`) as planned in the test blueprint.

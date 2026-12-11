@@ -6,7 +6,7 @@ title: "Migrate scan path to SQLT_CHR, SQLCS_NCHAR, compact sizing, hoisted disp
 description: "Propagate charset_forms on OracleBindData, read OCI_ATTR_CHARSET_FORM, switch defines to SQLT_CHR with ComputeOracleFetchBufferSize and hoisted PopulateOracleOutputColumn, complete OracleBindData::Equals with OracleSettings::operator==, drop dead TO_CHAR check, and migrate scan statements to OCIStmtPtr + PrepareOCIStatement."
 worksheet_format: full
 status: draft
-state: pending
+state: completed
 priority: P1
 verification_strategy: regression_tdd
 depends_on:
@@ -38,7 +38,7 @@ last_verified_commit: null
 verification_evidence: null
 created_at: 2026-12-11T01:16:07Z
 updated_at: 2026-12-11T02:02:00Z
-commit: null
+commit: 015fc9f
 sources:
   - id: settings-hdr
     resource: repo:src/include/oracle_settings.hpp::OracleSettings
@@ -53,6 +53,7 @@ sources:
     resource: repo:.agents/bundles/research/encoding-and-codebase-audit_20261211.md
     title: "Issue #50 Character Encoding, Sibling Bugs, Performance & Release Audit"
 tags: [oracle, scan, encoding, performance, statement-cache]
+completed_at: 2026-12-11T04:59:39Z
 ---
 
 # Migrate scan path to SQLT_CHR, SQLCS_NCHAR, compact sizing, hoisted dispatch, full Equals, and PrepareOCIStatement
@@ -143,3 +144,10 @@ Out of scope: modifying `src/storage/oracle_table_entry.cpp` or internalizing `O
 - [ ] `make release && make lint && make test-unit` exits `0`.
 
 ## Notes & Discoveries
+
+- Added inline `OracleSettings::operator==` and `operator!=` comparing all 16 fields in `src/include/oracle_settings.hpp`.
+- Added `vector<ub1> charset_forms` to `OracleBindData`, switched `OracleScanState::stmt` to `OCIStmtPtr` (preserving declaration after `conn_handle` so `OCIStmtRelease` runs before returning the connection to the pool), and included `"oracle_utils.hpp"` in `src/include/oracle_table_function.hpp`.
+- Updated `src/oracle_scan.cpp`: moved file-private helpers into an anonymous namespace, added `ApplyScanStatementAttributes` (unconditional post-prepare refresh of `OCI_ATTR_CALL_TIMEOUT`, `OCI_ATTR_PREFETCH_ROWS`, and `OCI_ATTR_PREFETCH_MEMORY`) and `ApplyNCharDefineAttributes` (`SQLCS_NCHAR` before `OCI_CHARSET_AL32UTF8`), copied `charset_forms` in `OracleBindData::Copy`, expanded `OracleBindData::Equals` to compare all semantic fields, read `OCI_ATTR_CHARSET_FORM` and sized buffers with `ComputeOracleFetchBufferSize` in `OracleBindInternal`, removed the dead `TO_CHAR` check in `OracleQueryBind`, migrated bind and init statements to `PrepareOCIStatement` + `SQLT_CHR` without `* 4` or `4000`-byte floor, and delegated fetch conversion in `OracleQueryFunction` to `PopulateOracleOutputColumn` while retaining indicator checks and `output.SetChildCardinality(rows_fetched)`.
+- Caveats / unverified paths:
+  - Live Oracle verification of `VARCHAR2(N CHAR)` 4-byte UTF-8 boundaries, `NCHAR`/`NVARCHAR2`/`NCLOB` round-trips, compact scalar `scan_buffer_bytes`, and cached statement attribute refreshes is deferred to Chapter 3 (`make integration` with Oracle 23ai container).
+  - In the offline sandbox environment, `make release` required `CCACHE_DISABLE=1` (read-only `~/.cache/ccache`), and `make lint` (`format-check`) failed trying to pip-install `black==24.*`; verified equivalent `clang-format --dry-run --Werror src/*.cpp src/storage/*.cpp src/include/*.hpp && CCACHE_DISABLE=1 make tidy-check` (all 16 files clean), `CCACHE_DISABLE=1 make release`, `./build/release/test/unittest "test/unit_tests/test_query_function.test"` (3 assertions passed), and `make test-unit` (17 passed, 0 skipped).

@@ -6,7 +6,7 @@ title: "Retire SetOracleOutputValue, temporary SQLT_STR shims, and header-public
 description: "Remove dead SetOracleOutputValue and temporary legacy SQLT_STR slicing helpers from oracle_type_conversion.cpp, move OracleConversionContext into the anonymous namespace, and switch metadata integer parsers to exact TrimmedSlice once t04 and t05 migrate to SQLT_CHR."
 worksheet_format: compact
 status: draft
-state: pending
+state: completed
 priority: P2
 verification_strategy: characterization
 depends_on:
@@ -34,7 +34,7 @@ last_verified_commit: null
 verification_evidence: null
 created_at: 2026-12-11T02:02:00Z
 updated_at: 2026-12-11T02:02:00Z
-commit: null
+commit: 015fc9f
 sources:
   - id: type-conv-hdr
     resource: repo:src/include/oracle_type_conversion.hpp::SetOracleOutputValue
@@ -46,6 +46,7 @@ sources:
     resource: repo:src/oracle_scan.cpp::OracleQueryFunction
     title: "Sole caller migrated to PopulateOracleOutputColumn in t04"
 tags: [oracle, conversion, cleanup, dead-code]
+completed_at: 2026-12-11T05:03:23Z
 ---
 
 # Retire SetOracleOutputValue, temporary SQLT_STR shims, and header-public OracleConversionContext

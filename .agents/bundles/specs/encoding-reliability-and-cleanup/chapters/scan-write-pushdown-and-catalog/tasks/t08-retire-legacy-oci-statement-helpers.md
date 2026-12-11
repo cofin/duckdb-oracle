@@ -6,7 +6,7 @@ title: "Retire legacy AllocateOCIStatement, AllocateSharedOCIStatement, and OCIS
 description: "Remove unused legacy statement allocation helpers from oracle_utils.hpp and retire OCIStmtPrepare from oracle_oci_api.hpp and oracle_oci_api.cpp once all statement callers use PrepareOCIStatement or PrepareSharedOCIStatement."
 worksheet_format: compact
 status: draft
-state: pending
+state: completed
 priority: P2
 verification_strategy: characterization
 depends_on:
@@ -38,7 +38,7 @@ last_verified_commit: null
 verification_evidence: null
 created_at: 2026-12-11T01:16:07Z
 updated_at: 2026-12-11T02:02:00Z
-commit: null
+commit: 015fc9f
 sources:
   - id: oracle-utils
     resource: repo:src/include/oracle_utils.hpp::AllocateOCIStatement
@@ -50,6 +50,7 @@ sources:
     resource: repo:src/oracle_oci_api.cpp::OCIStmtPrepare
     title: "Lazy OCI symbol resolver and wrapper"
 tags: [oracle, oci, cleanup, statement-cache]
+completed_at: 2026-12-11T05:05:54Z
 ---
 
 # Retire legacy AllocateOCIStatement, AllocateSharedOCIStatement, and OCIStmtPrepare symbols

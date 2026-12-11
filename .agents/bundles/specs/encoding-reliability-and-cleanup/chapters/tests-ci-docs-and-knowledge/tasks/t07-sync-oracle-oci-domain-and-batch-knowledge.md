@@ -6,15 +6,15 @@ title: "Sync Oracle OCI Domain, Batch & Gotchas Knowledge Chapters"
 description: "Update domains/oracle-oci.md, patterns/oci-batch-operations.md, and gotchas/oracle-oci.md to replace retired SetOracleOutputValue, SQLT_STR, GetOracleSettings path, and OCIStmtPrepare references."
 worksheet_format: compact
 status: draft
-state: pending
+state: completed
 priority: P2
 verification_strategy: documentation_validation
 depends_on: []
 read_set:
   - ".agents/bundles/knowledge/domains/oracle-oci.md:1-151"
   - ".agents/bundles/knowledge/patterns/oci-batch-operations.md:1-105"
-  - ".agents/bundles/knowledge/gotchas/oracle-oci.md:1-130"
-  - "src/include/oracle_type_conversion.hpp:1-31"
+  - ".agents/bundles/knowledge/gotchas/oracle-oci.md:1-120"
+  - "src/include/oracle_type_conversion.hpp:1-25"
   - "src/oracle_type_conversion.cpp:1-90"
   - "src/oracle_scan.cpp::OracleQueryFunction"
 files:
@@ -39,7 +39,7 @@ generated:
   at: "2026-12-11T02:02:00Z"
 created_at: 2026-12-11T02:02:00Z
 updated_at: 2026-12-11T02:02:00Z
-commit: null
+commit: 304f0bd
 sources:
   - id: oci-domain-kb
     resource: "repo:.agents/bundles/knowledge/domains/oracle-oci.md"
@@ -48,12 +48,13 @@ sources:
     resource: "repo:.agents/bundles/knowledge/patterns/oci-batch-operations.md"
     title: "OCI batch array fetch and bind knowledge chapter"
   - id: type-conv
-    resource: "repo:src/oracle_type_conversion.cpp::SetOracleOutputValue"
+    resource: "repo:src/oracle_type_conversion.cpp::PopulateOracleOutputColumn"
     title: "Oracle output conversion module (migrated to PopulateOracleOutputColumn in Chapter 2)"
   - id: oracle-scan
     resource: "repo:src/oracle_scan.cpp::OracleQueryFunction"
     title: "Array fetch and column-batch DuckDB vector population"
 tags: [okf, oracle, oci, conversion, knowledge]
+completed_at: 2026-12-11T05:28:40Z
 ---
 
 # Sync Oracle OCI Domain and Batch Operations Knowledge Chapters
@@ -105,6 +106,6 @@ Out of scope: modifying `architecture/oracle-oci-subsystem.md`, `patterns/oci-ra
 
 ## Acceptance Criteria
 
-- [ ] `domains/oracle-oci.md`, `patterns/oci-batch-operations.md`, and `gotchas/oracle-oci.md` fix retired `SetOracleOutputValue` and `oracle_settings.cpp::GetOracleSettings` URIs and remove stale `SQLT_STR`/`OCIStmtPrepare` claims.
+- [ ] `domains/oracle-oci.md`, `patterns/oci-batch-operations.md`, and `gotchas/oracle-oci.md` fix retired `SetOracleOutputValue` and stale `GetOracleSettings` URIs and remove stale `SQLT_STR`/`OCIStmtPrepare` claims.
 - [ ] Both files accurately describe `OCIStmtPrepare2`/`PrepareOCIStatement`, `SQLT_CHR` + `SQLCS_NCHAR`, `ComputeOracleFetchBufferSize`, `PopulateOracleOutputColumn`, direct `TryDecimalStringCast`, 64-row metadata fetches, and 64B initial write buffer sizing.
 - [ ] Both files refresh `verified[]` and pass `bb validate --okf --strict --workspace . --json` and `bb design check` with zero errors.

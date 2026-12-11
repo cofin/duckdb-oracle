@@ -6,7 +6,7 @@ title: "Migrate remaining ORACLE_DEBUG getenv checks in pushdown, functions, and
 description: "Replace all 13 remaining hot-path getenv(\"ORACLE_DEBUG\") calls across src/oracle_pushdown.cpp, src/oracle_functions.cpp, and src/storage/oracle_write.cpp with OracleDebugEnabled()."
 worksheet_format: compact
 status: draft
-state: pending
+state: completed
 priority: P2
 verification_strategy: characterization
 depends_on: ["oci-utf8-pooling-and-lifecycle:t02"]
@@ -30,7 +30,7 @@ blocked_reason: null
 unblock_condition: null
 next_step: null
 created_at: 2026-12-11T01:16:07Z
-commit: null
+commit: 015fc9f
 tags: [oracle, concurrency, cleanup, pushdown, write]
 sources:
   - id: pushdown
@@ -42,6 +42,7 @@ sources:
   - id: oracle-write
     resource: repo:src/storage/oracle_write.cpp::OracleWriteInitGlobal
     title: "Write init ORACLE_DEBUG call site"
+completed_at: 2026-12-11T04:42:27Z
 ---
 
 # Migrate remaining ORACLE_DEBUG getenv checks in pushdown, functions, and write paths

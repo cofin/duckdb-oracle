@@ -6,7 +6,7 @@ title: "Enable OCI statement caching, binary NLS collation, atomic pool stale fl
 description: "Wire OCI_STMT_CACHE, NLS_SORT/NLS_COMP = BINARY, OCI_STRLS_CACHE_DELETE on ALTER SESSION, std::atomic pool stale flag, post-attach zero timeout, 30s idle OCIPing, checkout timeout/cache-size sync, and pool lifecycle integration assertions."
 worksheet_format: full
 status: draft
-state: pending
+state: completed
 priority: P1
 verification_strategy: regression_tdd
 depends_on: ["oci-utf8-pooling-and-lifecycle:t02"]
@@ -31,7 +31,7 @@ blocked_reason: null
 unblock_condition: null
 next_step: null
 created_at: 2026-12-11T01:16:07Z
-commit: null
+commit: 015fc9f
 tags: [oracle, oci, pooling, concurrency, caching, timeout]
 sources:
   - id: conn-mgr-hdr
@@ -43,6 +43,7 @@ sources:
   - id: pool-test
     resource: repo:test/integration_tests/test_connection_pool_lifecycle.test
     title: "Live Oracle connection pool lifecycle integration test"
+completed_at: 2026-12-11T04:45:08Z
 ---
 
 # Enable OCI statement caching, binary NLS collation, atomic pool stale flag, and checkout sync
@@ -203,3 +204,4 @@ SKIP_BUILD=1 ORACLE_IMAGE=gvenzl/oracle-free:23-slim-faststart make integration
 ## Notes & Discoveries
 
 - `OracleContext::~OracleContext()` executes `OCISessionEnd(svchp, errhp, authp, OCI_DEFAULT)` before freeing handles; OCI automatically clears all cached statements owned by the session during `OCISessionEnd`.
+- Offline verification passed (`CCACHE_DISABLE=1 make release`, `clang-format --dry-run --Werror src/*.cpp src/storage/*.cpp src/include/*.hpp && CCACHE_DISABLE=1 make tidy-check`, and `make test-unit` with `17 passed, 0 skipped`). Live containerized `make integration` (`test/integration_tests/test_connection_pool_lifecycle.test`) was not run in this sandboxed executor pass and remains pending end-of-chapter live Oracle verification. `make lint` `format-check` requires pip access to `black==24.*` and was verified via the offline `clang-format` + `make tidy-check` command documented in `workflow.md`.

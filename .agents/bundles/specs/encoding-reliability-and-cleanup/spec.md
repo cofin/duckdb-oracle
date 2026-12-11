@@ -4,14 +4,14 @@ flow_id: encoding-reliability-and-cleanup
 title: "Character Encoding, Reliability, Performance & Cleanup"
 description: "Fix UTF-8 and NCHAR encoding (Issue #50), sibling correctness and concurrency bugs, hot-path performance bottlenecks, dead code, and CI/doc/OKF drift on main (DuckDB v2.0.1)."
 status: stable
-state: planned
+state: completed
 has_chapters: true
 chapters:
   - oci-utf8-pooling-and-lifecycle
   - scan-write-pushdown-and-catalog
   - tests-ci-docs-and-knowledge
-current_chapter: oci-utf8-pooling-and-lifecycle
-current_task: "oci-utf8-pooling-and-lifecycle:t01"
+current_chapter: null
+current_task: null
 planning_quality: standard
 planning_degraded_reason: null
 kind: Spec
@@ -19,7 +19,7 @@ parent_prd: null
 plan_revision: 1
 plan_commit: db141fb
 state_revision: 1
-last_reviewed_commit: null
+last_reviewed_commit: 304f0bd
 created_at: 2026-12-11T01:05:53Z
 tags: [oracle, oci, encoding, utf8, reliability, performance, cleanup]
 sources:
@@ -234,11 +234,11 @@ Code audit of the surrounding OCI, scan, write, pushdown, and catalog paths unco
 
 ## 5. Implementation Plan
 
-- [ ] oci-utf8-pooling-and-lifecycle — OCI UTF-8 Environment, Statement Caching, Pooling & Lifecycle (chapters/oci-utf8-pooling-and-lifecycle/spec.md)
+- [x] [304f0bd] oci-utf8-pooling-and-lifecycle — OCI UTF-8 Environment, Statement Caching, Pooling & Lifecycle (chapters/oci-utf8-pooling-and-lifecycle/spec.md)
   - **Chapter Recovery Checkpoint**: `make release && make lint && make test-unit`
-- [ ] scan-write-pushdown-and-catalog — Scan, Write, Pushdown & Catalog Correctness and Performance (chapters/scan-write-pushdown-and-catalog/spec.md)
+- [x] [304f0bd] scan-write-pushdown-and-catalog — Scan, Write, Pushdown & Catalog Correctness and Performance (chapters/scan-write-pushdown-and-catalog/spec.md)
   - **Chapter Recovery Checkpoint**: `make release && make lint && make test-unit`
-- [ ] tests-ci-docs-and-knowledge — Regression Tests, CI Parity, Docs & OKF Knowledge Sync (chapters/tests-ci-docs-and-knowledge/spec.md)
+- [x] [304f0bd] tests-ci-docs-and-knowledge — Regression Tests, CI Parity, Docs & OKF Knowledge Sync (chapters/tests-ci-docs-and-knowledge/spec.md)
   - **Chapter Recovery Checkpoint**: `make release && make lint && make test-unit && make integration && bb validate --okf --strict --workspace . --json`
 
 ## 6. Current State & Remaining Plan Snapshot

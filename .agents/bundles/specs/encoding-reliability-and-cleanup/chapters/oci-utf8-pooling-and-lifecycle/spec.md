@@ -6,17 +6,17 @@ chapter_id: oci-utf8-pooling-and-lifecycle
 title: "OCI UTF-8 Environment, Statement Caching, Pooling & Lifecycle"
 description: "Switch OCI environment creation to AL32UTF8 with NCHAR literal replacement, enable OCI statement caching and RAII helpers, fix pool concurrency and checkout attribute sync, and eliminate hot-path getenv races."
 status: stable
-state: planned
+state: completed
 planning_status: complete
 depends_on_chapters: []
 replan_trigger: null
-current_task: "oci-utf8-pooling-and-lifecycle:t01"
+current_task: null
 planning_quality: standard
 planning_degraded_reason: null
 plan_revision: 1
 plan_commit: db141fb
 state_revision: 1
-last_reviewed_commit: null
+last_reviewed_commit: 304f0bd
 created_at: 2026-12-11T01:16:07Z
 tags: [oracle, oci, encoding, utf8, pooling, lifecycle, concurrency]
 sources:
@@ -199,11 +199,11 @@ Users connecting with `NLS_LANG` unset or set to a single-byte locale (for examp
 
 ## 5. Implementation Plan
 
-- [ ] t01 — Declare & lazily resolve UTF-8 and statement-cache OCI ABI symbols (`OCIEnvNlsCreate`, `OCIStmtPrepare2`, `OCIStmtRelease`), add verified OCI constants, and switch `GetOrCreateEnv()` to `AL32UTF8` (tasks/t01-oci-abi-utf8-env-and-symbols.md)
-- [ ] t02 — Add RAII `PrepareOCIStatement`, cached `OracleDebugEnabled()`, and $O(N)$ `HasDuplicateColumnNames()` in `oracle_utils.hpp` (tasks/t02-raii-stmt-cache-and-utils.md)
-- [ ] t03 — Wire `OCI_STMT_CACHE`, `NLS_SORT`/`NLS_COMP = BINARY`, atomic `pool->stale`, post-attach zero timeout, 30s idle `OCIPing`, checkout settings sync, and pool lifecycle tests (tasks/t03-session-cache-pooling-and-lifecycle.md)
-- [ ] t04 — Remove duplicate `OCI_ATTR_VECTOR_DATA_FORMAT` macro and scan `#ifdef` guard, and migrate scan `ORACLE_DEBUG` checks to `OracleDebugEnabled()` (tasks/t04-scan-vector-macro-and-debug-env.md)
-- [ ] t05 — Migrate remaining `ORACLE_DEBUG` checks in pushdown, functions, and writes to `OracleDebugEnabled()` (tasks/t05-pushdown-funcs-write-debug-env.md)
+- [x] [015fc9f] t01 — Declare & lazily resolve UTF-8 and statement-cache OCI ABI symbols (`OCIEnvNlsCreate`, `OCIStmtPrepare2`, `OCIStmtRelease`), add verified OCI constants, and switch `GetOrCreateEnv()` to `AL32UTF8` (tasks/t01-oci-abi-utf8-env-and-symbols.md)
+- [x] [015fc9f] t02 — Add RAII `PrepareOCIStatement`, cached `OracleDebugEnabled()`, and $O(N)$ `HasDuplicateColumnNames()` in `oracle_utils.hpp` (tasks/t02-raii-stmt-cache-and-utils.md)
+- [x] [015fc9f] t03 — Wire `OCI_STMT_CACHE`, `NLS_SORT`/`NLS_COMP = BINARY`, atomic `pool->stale`, post-attach zero timeout, 30s idle `OCIPing`, checkout settings sync, and pool lifecycle tests (tasks/t03-session-cache-pooling-and-lifecycle.md)
+- [x] [015fc9f] t04 — Remove duplicate `OCI_ATTR_VECTOR_DATA_FORMAT` macro and scan `#ifdef` guard, and migrate scan `ORACLE_DEBUG` checks to `OracleDebugEnabled()` (tasks/t04-scan-vector-macro-and-debug-env.md)
+- [x] [015fc9f] t05 — Migrate remaining `ORACLE_DEBUG` checks in pushdown, functions, and writes to `OracleDebugEnabled()` (tasks/t05-pushdown-funcs-write-debug-env.md)
 
 **Chapter Recovery Checkpoint**: `make release && make lint && make test-unit` (plus `SKIP_BUILD=1 ORACLE_IMAGE=gvenzl/oracle-free:23-slim-faststart make integration` when a container runtime is available).
 

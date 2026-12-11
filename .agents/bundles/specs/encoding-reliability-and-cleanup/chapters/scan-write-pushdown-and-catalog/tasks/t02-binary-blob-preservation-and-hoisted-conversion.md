@@ -6,7 +6,7 @@ title: "Fix trailing-0x00 BLOB truncation, hoist column dispatch, and parse DECI
 description: "Use exact (data, length) slicing in RawSlice for PopulateOracleOutputColumn and BLOB while keeping legacy SQLT_STR trailing-NUL stripping in SetOracleOutputValue until t04/t05/t09, hoist column dispatch, and parse DECIMAL directly via TryDecimalStringCast."
 worksheet_format: full
 status: draft
-state: pending
+state: completed
 priority: P1
 verification_strategy: regression_tdd
 depends_on: []
@@ -33,7 +33,7 @@ last_verified_commit: null
 verification_evidence: null
 created_at: 2026-12-11T01:16:07Z
 updated_at: 2026-12-11T02:02:00Z
-commit: null
+commit: 015fc9f
 sources:
   - id: type-conv-hdr
     resource: repo:src/include/oracle_type_conversion.hpp::SetOracleOutputValue
@@ -48,6 +48,7 @@ sources:
     resource: repo:.agents/bundles/research/encoding-and-codebase-audit_20261211.md
     title: "Issue #50 Character Encoding, Sibling Bugs, Performance & Release Audit"
 tags: [oracle, conversion, blob, decimal, performance]
+completed_at: 2026-12-11T04:53:14Z
 ---
 
 # Fix trailing-0x00 BLOB truncation, hoist column dispatch, and parse DECIMAL directly
@@ -141,3 +142,9 @@ Out of scope: switching `OracleQueryFunction` in `src/oracle_scan.cpp` to `SQLT_
 - [ ] `make release && make lint && make test-unit` exits `0`.
 
 ## Notes & Discoveries
+
+- Implemented `PopulateOracleOutputColumn` in `src/include/oracle_type_conversion.hpp` and `src/oracle_type_conversion.cpp` with exact `(data, length)` slicing (`RawSlice`, `TrimmedSlice`, `ReadOracleString`), hoisted `target_type.id()` dispatch and `FlatVector::GetDataMutable<T>` acquisition, and direct `DECIMAL` parsing via `TryDecimalStringCast<T>` (`int16_t`, `int32_t`, `int64_t`, `hugeint_t`).
+- Preserved intermediate live-Oracle `SQLT_STR` compatibility via file-private `LegacyStrSlice` / `LegacyTrimmedSlice` / `LegacyReadOracleString` for non-BLOB branches of `SetOracleOutputValue` and `TryParseOracleMetadataInt` / `TryParseOracleMetadataIndex` until `t04`, `t05`, and `t09`.
+- Caveats / unverified paths:
+  - Live Oracle verification of trailing-`0x00` `BLOB`/`RAW`/`LONG RAW` payloads and direct `DECIMAL` widths is deferred to Chapter 3 (`make integration` with Oracle 23ai container).
+  - In the offline sandbox environment, `make release` required `CCACHE_DISABLE=1` (read-only `~/.cache/ccache`), and `make lint` (`format-check`) failed trying to pip-install `black==24.*`; verified equivalent `clang-format --dry-run --Werror src/*.cpp src/storage/*.cpp src/include/*.hpp && CCACHE_DISABLE=1 make tidy-check` (all 16 files clean), `CCACHE_DISABLE=1 make release`, and `make test-unit` (17/17 passed).

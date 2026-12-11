@@ -6,7 +6,7 @@ title: "CI Platform Exclusions, .gitignore Hygiene & Compatibility Docs"
 description: "Align main-distribution-pipeline.yml exclude_archs with description.yml, prune stale .gitignore entries, and match docs/COMPATIBILITY.md Instant Client search order to EnsureOCILoaded."
 status: draft
 worksheet_format: compact
-state: pending
+state: completed
 priority: P2
 verification_strategy: static_validation
 depends_on: []
@@ -34,7 +34,7 @@ generated:
   by: "agent:bb-planner"
   at: "2026-12-11T01:16:07Z"
 created_at: "2026-12-11T01:16:07Z"
-commit: null
+commit: 015fc9f
 tags: [ci, docs, hygiene, compatibility]
 sources:
   - id: dist-workflow
@@ -49,6 +49,7 @@ sources:
   - id: oci-api-cpp
     resource: "repo:src/oracle_oci_api.cpp::EnsureOCILoaded"
     title: "Implemented 3-step OCI shared library search order"
+completed_at: 2026-12-11T05:15:11Z
 ---
 
 # CI Platform Exclusions, .gitignore Hygiene & Compatibility Docs

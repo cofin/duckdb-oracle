@@ -6,7 +6,7 @@ title: "Add UTF-8 and statement-cache OCI C ABI symbols and switch GetOrCreateEn
 description: "Declare and lazily load OCIEnvNlsCreate, OCIStmtPrepare2, and OCIStmtRelease with verified charset and cache constants, retire OCIEnvCreate, and initialize OCI environments with AL32UTF8 and OCI_NCHAR_LITERAL_REPLACE_ON."
 worksheet_format: full
 status: draft
-state: pending
+state: completed
 priority: P1
 verification_strategy: regression_tdd
 depends_on: []
@@ -32,7 +32,7 @@ blocked_reason: null
 unblock_condition: null
 next_step: null
 created_at: 2026-12-11T01:16:07Z
-commit: null
+commit: 015fc9f
 tags: [oracle, oci, encoding, utf8, abi]
 sources:
   - id: oci-api-hdr
@@ -44,6 +44,7 @@ sources:
   - id: conn-mgr
     resource: repo:src/oracle_connection_manager.cpp::OracleConnectionManager::GetOrCreateEnv
     title: "OCI environment initialization"
+completed_at: 2026-12-11T04:32:50Z
 ---
 
 # Add UTF-8 and statement-cache OCI C ABI symbols and switch GetOrCreateEnv to OCIEnvNlsCreate

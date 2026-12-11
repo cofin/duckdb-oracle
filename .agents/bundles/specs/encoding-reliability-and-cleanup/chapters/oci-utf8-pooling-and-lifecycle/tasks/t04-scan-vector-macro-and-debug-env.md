@@ -6,7 +6,7 @@ title: "Remove duplicate OCI_ATTR_VECTOR_DATA_FORMAT macro and migrate scan ORAC
 description: "Delete the duplicate #define OCI_ATTR_VECTOR_DATA_FORMAT macro and its #ifdef guard in src/oracle_scan.cpp atomically, and replace all 5 getenv(\"ORACLE_DEBUG\") calls in src/oracle_scan.cpp with OracleDebugEnabled()."
 worksheet_format: compact
 status: draft
-state: pending
+state: completed
 priority: P2
 verification_strategy: characterization
 depends_on: ["oci-utf8-pooling-and-lifecycle:t02"]
@@ -30,7 +30,7 @@ blocked_reason: null
 unblock_condition: null
 next_step: null
 created_at: 2026-12-11T01:16:07Z
-commit: null
+commit: 015fc9f
 tags: [oracle, oci, cleanup, concurrency, scan]
 sources:
   - id: oci-api-hdr
@@ -39,6 +39,7 @@ sources:
   - id: oracle-scan
     resource: repo:src/oracle_scan.cpp::OracleBindInternal
     title: "SQLT_VEC format guard and scan ORACLE_DEBUG call sites"
+completed_at: 2026-12-11T04:42:39Z
 ---
 
 # Remove duplicate OCI_ATTR_VECTOR_DATA_FORMAT macro and migrate scan ORACLE_DEBUG checks

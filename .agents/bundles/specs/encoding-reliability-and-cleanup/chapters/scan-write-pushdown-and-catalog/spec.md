@@ -6,7 +6,7 @@ chapter_id: scan-write-pushdown-and-catalog
 title: "Scan, Write, Pushdown & Catalog Correctness and Performance"
 description: "Propagate UTF-8 and NCHAR charset semantics across scan, metadata, write, and pushdown paths, eliminate binary truncation and catalog version/schema bugs, remove hot-path memory and allocation overhead, and complete statement-cache migration."
 status: stable
-state: planned
+state: completed
 planning_status: complete
 planning_quality: standard
 planning_degraded_reason: null
@@ -16,9 +16,9 @@ replan_trigger: null
 plan_revision: 1
 plan_commit: db141fb
 state_revision: 1
-current_task: "scan-write-pushdown-and-catalog:t01"
+current_task: null
 last_verified_checkpoint: null
-last_reviewed_commit: null
+last_reviewed_commit: 304f0bd
 created_at: 2026-12-11T01:16:07Z
 updated_at: 2026-12-11T02:02:00Z
 tags: [oracle, oci, encoding, scan, write, pushdown, catalog]
@@ -220,25 +220,25 @@ This chapter fixes character encoding, binary fidelity, catalog metadata reliabi
 
 ### Step 1: Registry, Conversion & Catalog Foundations (parallel, separate files)
 
-- [ ] t01 — Propagate NCHAR charset form and unify fetch buffer sizing in OracleTypeRegistry (tasks/t01-type-registry-nchar-and-buffer-sizing.md)
-- [ ] t02 — Fix trailing-0x00 BLOB truncation, hoist column dispatch, and parse DECIMAL directly (tasks/t02-binary-blob-preservation-and-hoisted-conversion.md)
-- [ ] t03 — Fix catalog version fallback, ATTACH current_schema persistence, registry pruning, and dead attach key (tasks/t03-catalog-version-fallback-and-schema-persistence.md)
+- [x] [015fc9f] t01 — Propagate NCHAR charset form and unify fetch buffer sizing in OracleTypeRegistry (tasks/t01-type-registry-nchar-and-buffer-sizing.md)
+- [x] [015fc9f] t02 — Fix trailing-0x00 BLOB truncation, hoist column dispatch, and parse DECIMAL directly (tasks/t02-binary-blob-preservation-and-hoisted-conversion.md)
+- [x] [015fc9f] t03 — Fix catalog version fallback, ATTACH current_schema persistence, registry pruning, and dead attach key (tasks/t03-catalog-version-fallback-and-schema-persistence.md)
 
 ### Step 2: Scan, Metadata, Execute, Write & Pushdown Callers (parallel after Step 1, separate files)
 
-- [ ] t04 — Migrate scan path to SQLT_CHR, SQLCS_NCHAR, compact sizing, hoisted dispatch, full Equals, and PrepareOCIStatement (tasks/t04-scan-utf8-nchar-dispatch-and-stmt-cache.md)
-- [ ] t05 — Batch-fetch metadata rows with SQLT_CHR/SQLCS_NCHAR and migrate metadata and oracle_execute to PrepareOCIStatement (tasks/t05-metadata-batch-fetch-and-execute-stmt-cache.md)
-- [ ] t06 — Fix write NCHAR binds, SQLT_ODT IsFinite, 64B floor, duckdb_fmt vector formatting, and NVARCHAR2 pushdown literals (tasks/t06-write-nchar-tuning-and-pushdown-literals.md)
+- [x] [015fc9f] t04 — Migrate scan path to SQLT_CHR, SQLCS_NCHAR, compact sizing, hoisted dispatch, full Equals, and PrepareOCIStatement (tasks/t04-scan-utf8-nchar-dispatch-and-stmt-cache.md)
+- [x] [015fc9f] t05 — Batch-fetch metadata rows with SQLT_CHR/SQLCS_NCHAR and migrate metadata and oracle_execute to PrepareOCIStatement (tasks/t05-metadata-batch-fetch-and-execute-stmt-cache.md)
+- [x] [015fc9f] t06 — Fix write NCHAR binds, SQLT_ODT IsFinite, 64B floor, duckdb_fmt vector formatting, and NVARCHAR2 pushdown literals (tasks/t06-write-nchar-tuning-and-pushdown-literals.md)
 
 ### Step 3: Zero-RTT Table Bind & Legacy Symbol Retirement (parallel after Step 2, separate files)
 
-- [ ] t07 — Persist column sizing and charset metadata for zero-RTT OracleTableEntry::GetScanFunction bind (tasks/t07-attached-table-zero-rtt-bind.md)
-- [ ] t08 — Retire legacy AllocateOCIStatement, AllocateSharedOCIStatement, and OCIStmtPrepare symbols (tasks/t08-retire-legacy-oci-statement-helpers.md)
-- [ ] t09 — Retire SetOracleOutputValue, temporary SQLT_STR shims, and header-public OracleConversionContext (tasks/t09-retire-legacy-set-oracle-output-value.md)
+- [x] [015fc9f] t07 — Persist column sizing and charset metadata for zero-RTT OracleTableEntry::GetScanFunction bind (tasks/t07-attached-table-zero-rtt-bind.md)
+- [x] [015fc9f] t08 — Retire legacy AllocateOCIStatement, AllocateSharedOCIStatement, and OCIStmtPrepare symbols (tasks/t08-retire-legacy-oci-statement-helpers.md)
+- [x] [015fc9f] t09 — Retire SetOracleOutputValue, temporary SQLT_STR shims, and header-public OracleConversionContext (tasks/t09-retire-legacy-set-oracle-output-value.md)
 
 ### Step 4: Scan Bind Helper Internalization (after `t07`)
 
-- [ ] t10 — Internalize OracleBindInternal in oracle_scan.cpp and drop dead parameters (tasks/t10-internalize-oracle-bind-internal.md)
+- [x] [015fc9f] t10 — Internalize OracleBindInternal in oracle_scan.cpp and drop dead parameters (tasks/t10-internalize-oracle-bind-internal.md)
 
 - **Chapter Recovery Checkpoint**: `make release && make lint && make test-unit`
 
