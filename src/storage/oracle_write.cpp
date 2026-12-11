@@ -232,6 +232,13 @@ static bool IsOracleVectorType(const string &oracle_type) {
 	return type == "VECTOR" || StringUtil::StartsWith(type, "VECTOR(");
 }
 
+static bool IsOracleNationalCharType(const string &oracle_type) {
+	auto type = StringUtil::Upper(oracle_type);
+	StringUtil::Trim(type);
+	return type == "NCHAR" || type == "NVARCHAR2" || type == "NCLOB" || type == "NATIONAL CHAR" ||
+	       type == "NATIONAL CHARACTER";
+}
+
 static idx_t ParseOracleVectorDimension(const string &oracle_type) {
 	auto type = StringUtil::Upper(oracle_type);
 	auto open = type.find('(');
@@ -571,6 +578,18 @@ void OracleWriteGlobalState::Sink(DataChunk &chunk, const vector<string> &column
 			                           static_cast<sb4>(col_buf.element_size), bind_type, col_buf.indicators.data(),
 			                           col_buf.lengths.data(), nullptr, 0, nullptr, OCI_DEFAULT),
 			              ctx->errhp, "OCIBindByPos");
+
+			if (bind_type == SQLT_CHR && col_idx < oracle_types.size() &&
+			    IsOracleNationalCharType(oracle_types[col_idx])) {
+				ub1 charset_form = SQLCS_NCHAR;
+				CheckOCIError(OCIAttrSet(col_buf.bind_handle, OCI_HTYPE_BIND, &charset_form, 0, OCI_ATTR_CHARSET_FORM,
+				                         ctx->errhp),
+				              ctx->errhp, "OCIAttrSet OCI_ATTR_CHARSET_FORM");
+				ub2 charset_id = OCI_CHARSET_AL32UTF8;
+				CheckOCIError(
+				    OCIAttrSet(col_buf.bind_handle, OCI_HTYPE_BIND, &charset_id, 0, OCI_ATTR_CHARSET_ID, ctx->errhp),
+				    ctx->errhp, "OCIAttrSet OCI_ATTR_CHARSET_ID");
+			}
 
 			CheckOCIError(OCIBindArrayOfStruct(col_buf.bind_handle, ctx->errhp, static_cast<ub4>(col_buf.element_size),
 			                                   static_cast<ub4>(sizeof(sb2)), static_cast<ub4>(sizeof(ub2)), 0),

@@ -74,6 +74,7 @@ unique_ptr<FunctionData> OracleBindData::Copy() const {
 	copy->oci_types = oci_types;
 	copy->oci_sizes = oci_sizes;
 	copy->oracle_type_names = oracle_type_names;
+	copy->charset_forms = charset_forms;
 	copy->pushdown_eligible = pushdown_eligible;
 	copy->pushdown_clauses = pushdown_clauses;
 	copy->column_names = column_names;
@@ -106,6 +107,7 @@ unique_ptr<FunctionData> OracleBindInternal(ClientContext &context, const string
 	result->oci_types.clear();
 	result->oci_sizes.clear();
 	result->oracle_type_names.clear();
+	result->charset_forms.clear();
 	result->pushdown_eligible.clear();
 	result->converted_select_exprs.clear();
 	result->base_query = query;
@@ -204,6 +206,13 @@ unique_ptr<FunctionData> OracleBindInternal(ClientContext &context, const string
 		ub4 col_size = char_len > 0 ? static_cast<ub4>(char_len) : (data_size > 0 ? static_cast<ub4>(data_size) : 4000);
 		result->oci_sizes.push_back(col_size);
 
+		ub1 charset_form = SQLCS_IMPLICIT;
+		if (OCIAttrGet(param.get(), OCI_DTYPE_PARAM, &charset_form, nullptr, OCI_ATTR_CHARSET_FORM, ctx->errhp) !=
+		    OCI_SUCCESS) {
+			charset_form = SQLCS_IMPLICIT;
+		}
+		result->charset_forms.push_back(charset_form == SQLCS_NCHAR ? SQLCS_NCHAR : SQLCS_IMPLICIT);
+
 		OracleTypeMetadata type_metadata;
 		type_metadata.column_name = result->column_names.back();
 		type_metadata.oci_type = data_type;
@@ -237,6 +246,9 @@ unique_ptr<FunctionData> OracleBindInternal(ClientContext &context, const string
 		auto decision = OracleTypeRegistry::ResolveOciDescribe(type_metadata, result->settings);
 		OracleTypeRegistry::ValidateSupported(decision, type_metadata);
 		result->oracle_type_names.push_back(decision.normalized_type);
+		if (result->charset_forms.back() == SQLCS_NCHAR && decision.normalized_type == "VARCHAR2") {
+			result->oracle_type_names.back() = "NVARCHAR2";
+		}
 		result->pushdown_eligible.push_back(decision.pushdown_eligible);
 		if (IsLargeOracleCategory(decision.category)) {
 			result->oci_sizes.back() = NumericLimits<ub2>::Maximum();
@@ -253,6 +265,7 @@ unique_ptr<FunctionData> OracleBindInternal(ClientContext &context, const string
 		if (decision.RequiresQueryRewrite(conversion_version)) {
 			needs_wrapper = true;
 			result->pushdown_eligible[i] = false;
+			result->charset_forms[i] = SQLCS_IMPLICIT;
 			result->converted_select_exprs.push_back(StringUtil::Format(
 			    "%s AS %s", decision.ConversionExpression(quoted_col, conversion_version).c_str(), quoted_col.c_str()));
 		} else {
@@ -554,7 +567,7 @@ unique_ptr<GlobalTableFunctionState> OracleInitGlobal(ClientContext &, TableFunc
 				if (bind.oci_sizes[bind_col_idx] >= NumericLimits<ub2>::Maximum()) {
 					size = NumericLimits<ub2>::Maximum();
 				} else {
-					size = bind.oci_sizes[bind_col_idx] * 4;
+					size = bind.oci_sizes[bind_col_idx] * 4 + 1;
 				}
 			}
 			if (size < 4000) {
@@ -579,6 +592,18 @@ unique_ptr<GlobalTableFunctionState> OracleInitGlobal(ClientContext &, TableFunc
 			                             state->indicators[active_idx].data(), state->return_lens[active_idx].data(),
 			                             nullptr, OCI_DEFAULT),
 			              state->err, "Failed to define OCI column");
+
+			if (type == SQLT_STR && bind_col_idx < bind.charset_forms.size() &&
+			    bind.charset_forms[bind_col_idx] == SQLCS_NCHAR) {
+				ub1 charset_form = SQLCS_NCHAR;
+				CheckOCIError(OCIAttrSet(state->defines[active_idx], OCI_HTYPE_DEFINE, &charset_form, 0,
+				                         OCI_ATTR_CHARSET_FORM, state->err),
+				              state->err, "Failed to set OCI define charset form");
+				ub2 charset_id = OCI_CHARSET_AL32UTF8;
+				CheckOCIError(OCIAttrSet(state->defines[active_idx], OCI_HTYPE_DEFINE, &charset_id, 0,
+				                         OCI_ATTR_CHARSET_ID, state->err),
+				              state->err, "Failed to set OCI define charset ID");
+			}
 
 			CheckOCIError(
 			    OCIDefineArrayOfStruct(state->defines[active_idx], state->err, size, sizeof(sb2), sizeof(ub2), 0),
