@@ -6,7 +6,7 @@ title: "Parallel AS OF SCN Scan Parity, Unprivileged Fallback & Catalog Metadata
 description: "Add secondary duckdb_parallel test user in 01_setup.sql, verify parallel AS OF SCN partition and ROWID-range scans plus unprivileged duckdb_test fallback in partition_pruning.test, and verify single-connection ATTACH, user_* owner routing, bulk schema scan, and zero-RTT GetStatistics() in metadata.test."
 status: draft
 worksheet_format: compact
-state: pending
+state: completed
 priority: P1
 verification_strategy: integration_acceptance
 depends_on: []
@@ -34,7 +34,7 @@ generated:
   by: "agent:bb-planner"
   at: "2026-12-11T01:58:00Z"
 created_at: "2026-12-11T01:58:00Z"
-commit: null
+commit: f2d9284
 tags: [oracle, parallelism, catalog, statistics, testing]
 sources:
   - id: init-sql
@@ -49,6 +49,7 @@ sources:
   - id: table-entry
     resource: "repo:src/storage/oracle_table_entry.cpp::OracleTableEntry::GetStatistics"
     title: "Attached table statistics seam"
+completed_at: 2026-12-11T17:44:43Z
 ---
 
 # Parallel AS OF SCN Scan Parity, Unprivileged Fallback & Catalog Metadata/Statistics Tests
@@ -115,7 +116,13 @@ Verify Chapter 1's catalog optimizations (single-connection `InitializeMetadata(
 
 ## Acceptance Criteria
 
-- [ ] `test/integration_tests/init_sql/01_setup.sql` creates `duckdb_parallel` idempotently with `V_$DATABASE` and `DBMS_FLASHBACK` grants while keeping `duckdb_test` unprivileged.
-- [ ] `test/integration_tests/oracle/partition_pruning.test` verifies parallel `AS OF SCN` partition and `ROWID`-range parity (`SUM`/`COUNT`/`MIN`/`MAX`), SQL shape assertions, `TopN` single-thread safety, and unprivileged `duckdb_test` fallback.
-- [ ] `test/integration_tests/oracle/metadata.test` verifies `current_schema 'SYS'` (`ora_sys.dual`), cross-schema `DUCKDB_PARALLEL` `all_*` bulk scan, session-user `user_*` bulk schema scan with `NOT NULL`/`VECTOR`/mixed-case tables, and zero-RTT `GetStatistics()` (`fetch_calls = 0` on `NOT NULL` `IS NULL`).
+- [x] `test/integration_tests/init_sql/01_setup.sql` creates `duckdb_parallel` idempotently with `V_$DATABASE` and `DBMS_FLASHBACK` grants while keeping `duckdb_test` unprivileged.
+- [x] `test/integration_tests/oracle/partition_pruning.test` verifies parallel `AS OF SCN` partition and `ROWID`-range parity (`SUM`/`COUNT`/`MIN`/`MAX`), SQL shape assertions, `TopN` single-thread safety, and unprivileged `duckdb_test` fallback.
+- [x] `test/integration_tests/oracle/metadata.test` verifies `current_schema 'SYS'` (`ora_sys.dual`), cross-schema `DUCKDB_PARALLEL` `all_*` bulk scan, session-user `user_*` bulk schema scan with `NOT NULL`/`VECTOR`/mixed-case tables, and zero-RTT `GetStatistics()` (`fetch_calls = 0` on `NOT NULL` `IS NULL`).
 - [ ] Offline `make test-unit` exits `0`, and live integration passes at the Chapter 3 recovery checkpoint.
+
+## Notes & Discoveries
+
+- **Offline lint substitution**: `make lint` failed inside `duckdb/Makefile`'s `format_venv` (`pip install black==24.*` unavailable offline/in sandbox); verified formatting and static analysis using the documented offline check `clang-format --dry-run --Werror src/*.cpp src/storage/*.cpp src/include/*.hpp && make tidy-check` (exited `0`, 16/16 files clean).
+- **Deferred live Oracle integration**: `make integration` against containerized Oracle Free 23ai was intentionally deferred to the Chapter 3 recovery checkpoint per task verification rules so parallel Step 1 workers (`t01`–`t04`) never race on `duckdb-oracle-test-db`. `make test-unit` exited `0` (17/17 passed, 0 skipped), and static sqllogictest/OCI SQL validation confirmed tab column counts, balanced quotes, and OCI `oracle_execute` semicolon discipline across `partition_pruning.test` (48 statements, 18 queries) and `metadata.test` (80 statements, 29 queries).
+- **Single-connection `InitializeMetadata()` coverage**: Test 20 in `test/integration_tests/oracle/metadata.test` wraps `ATTACH '' AS ora_sys (TYPE oracle, SECRET oracle_meta_test, current_schema 'SYS')` and `SELECT COUNT(*) FROM ora_sys.dual` under `SET oracle_connection_limit = 1` before restoring `8`, verifying single-connection `ATTACH` without pool deadlock alongside `all_*` on-demand lookup.

@@ -6,7 +6,7 @@ title: "Mark write and oracle_execute connections dirty before DML execution and
 description: "Call MarkTransactionDirty() before OCIStmtExecute and ClearTransactionDirty() after confirmed commit or rollback in OracleWriteGlobalState and OracleExecuteFunction so zero-RTT read release never skips rollback on dirty write sessions."
 worksheet_format: full
 status: draft
-state: pending
+state: completed
 priority: P1
 verification_strategy: regression_tdd
 depends_on:
@@ -29,7 +29,7 @@ blocked_reason: null
 unblock_condition: null
 next_step: null
 created_at: 2026-12-11T01:56:26Z
-commit: null
+commit: d90772d
 tags: [oracle, write, transaction, rollback, pooling]
 sources:
   - id: oracle-write
@@ -41,6 +41,7 @@ sources:
   - id: conn-mgr-hdr
     resource: repo:src/include/oracle_connection_manager.hpp::OracleConnectionHandle
     title: "Connection handle dirty-transaction API"
+completed_at: 2026-12-11T16:32:26Z
 ---
 
 # Mark write and oracle_execute connections dirty before DML execution and clear after confirmed commit or rollback
@@ -108,3 +109,5 @@ make test-unit
 ## Notes & Discoveries
 
 - Keeping `t08` scoped to dirty-transaction marking lets Chapter 1 pass `make integration` (`write_rollback.test` and `oracle_execute` error paths) before Chapter 2 begins write-pipeline refactoring.
+- Offline verification caveats: `make release` required `CCACHE_DISABLE=1` in the read-only sandbox cache; `make lint` failed in `duckdb/Makefile:format_venv` (`black==24.*` unavailable offline), so formatting was verified via `clang-format --dry-run --Werror src/*.cpp src/storage/*.cpp src/include/*.hpp` (exit `0`); `make tidy-check` hit an LLVM 21 `clang-tidy` crash (`bugprone-argument-comment`) on unrelated `src/storage/oracle_schema_entry.cpp`, while targeted `clang-tidy` against `src/storage/oracle_write.cpp` and `src/oracle_functions.cpp` exited `0` with zero project diagnostics.
+- Live Oracle commit/rollback integration tests (`test/integration_tests/oracle/{write,write_rollback}.test`) remain deferred to the chapter checkpoint.

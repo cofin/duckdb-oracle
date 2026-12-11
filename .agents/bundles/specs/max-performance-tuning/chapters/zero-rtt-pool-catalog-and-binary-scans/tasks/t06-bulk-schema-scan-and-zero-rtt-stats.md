@@ -6,7 +6,7 @@ title: "Wire InitializeMetadata, bulk schema CreateBulk scan, zero-RTT NOT NULL 
 description: "Route OracleCatalog::Initialize through InitializeMetadata(), add OracleTableEntry::CreateBulk for one-query schema scanning in OracleSchemaEntry::Scan(), optimize single-table LoadColumns with user_* and exact uppercase predicates, expose GetColumnMetadata() and zero-RTT NOT NULL BaseStatistics in GetStatistics(), and propagate oci_types in GetScanFunction()."
 worksheet_format: full
 status: draft
-state: pending
+state: completed
 priority: P1
 verification_strategy: behavior_tdd
 depends_on:
@@ -39,7 +39,7 @@ blocked_reason: null
 unblock_condition: null
 next_step: null
 created_at: 2026-12-11T01:56:26Z
-commit: null
+commit: d90772d
 tags: [oracle, catalog, metadata, statistics, bulk-scan]
 sources:
   - id: table-entry-hdr
@@ -54,6 +54,7 @@ sources:
   - id: sibling-spec
     resource: repo:.agents/bundles/specs/encoding-reliability-and-cleanup/spec.md
     title: "Prerequisite specification establishing zero-RTT OracleTableEntry::GetScanFunction"
+completed_at: 2026-12-11T16:35:39Z
 ---
 
 # Wire InitializeMetadata, bulk schema CreateBulk scan, zero-RTT NOT NULL GetStatistics, and oci_types scan bind propagation
@@ -183,3 +184,6 @@ make test-unit
 ## Notes & Discoveries
 
 - Keeping bulk schema column SQL constant (no dynamic `IN (...)` table list) avoids Oracle's 1000-element `IN` limit and hits OCI's session statement cache across repeated `SHOW TABLES` / cache refreshes.
+- `OracleTableEntry::CreateBulk` takes `const shared_ptr<OracleCatalogState> &state` rather than by-value `shared_ptr` to satisfy `clang-tidy`'s `performance-unnecessary-value-param` check (since `state` is copied into each created table entry inside the loop).
+- In the offline sandbox, `make lint`'s `format-check` sub-target fails trying to pip-install `black==24.*`; verified directly via `clang-format --dry-run --Werror src/*.cpp src/storage/*.cpp src/include/*.hpp` and `CCACHE_DISABLE=1 make tidy-check` (all 16 files clean) per `AGENTS.md`.
+- Live Oracle 23ai integration tests (`test/integration_tests/oracle/{metadata,schema_resolution,type_conversion}.test`) were not executed in this offline unit-test run and remain scheduled for the chapter checkpoint.

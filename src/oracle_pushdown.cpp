@@ -1,6 +1,7 @@
 #include "oracle_pushdown.hpp"
 #include "oracle_table_function.hpp"
 #include "oracle_utils.hpp"
+#include "duckdb/catalog/catalog_entry/table_catalog_entry.hpp"
 #include "duckdb/common/limits.hpp"
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/common/types/date.hpp"
@@ -8,13 +9,17 @@
 #include "duckdb/common/types/time.hpp"
 #include "duckdb/common/types/timestamp.hpp"
 #include "duckdb/parser/keyword_helper.hpp"
+#include "duckdb/planner/expression/bound_between_expression.hpp"
 #include "duckdb/planner/expression/bound_columnref_expression.hpp"
 #include "duckdb/planner/expression/bound_comparison_expression.hpp"
+#include "duckdb/planner/expression/bound_conjunction_expression.hpp"
 #include "duckdb/planner/expression/bound_constant_expression.hpp"
-#include "duckdb/planner/expression/bound_between_expression.hpp"
 #include "duckdb/planner/expression/bound_function_expression.hpp"
 #include "duckdb/planner/expression/bound_operator_expression.hpp"
 #include "duckdb/planner/expression/bound_reference_expression.hpp"
+#include "duckdb/planner/filter/expression_filter.hpp"
+#include "duckdb/storage/statistics/base_statistics.hpp"
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 
@@ -22,8 +27,39 @@ namespace duckdb {
 
 namespace {
 
+constexpr idx_t MAX_PUSHDOWN_DEPTH = 32;
+constexpr idx_t MAX_ORACLE_IN_ELEMENTS = 1000;
+
 string ColumnRefSQL(const string &col_name) {
 	return KeywordHelper::WriteQuotedAndEscaped(col_name, '"');
+}
+
+bool IsOracleTimeZoneType(const string &oracle_type_name) {
+	return StringUtil::Upper(oracle_type_name).find("TIME ZONE") != string::npos;
+}
+
+bool FormatOracleUtcTimestampLiteral(timestamp_t ts_val, string &out_sql) {
+	if (!ts_val.IsFinite()) {
+		return false;
+	}
+	date_t date_part;
+	dtime_t time_part;
+	Timestamp::Convert(ts_val, date_part, time_part);
+	int32_t year;
+	int32_t month;
+	int32_t day;
+	Date::Convert(date_part, year, month, day);
+	if (year < 1 || year > 9999) {
+		return false;
+	}
+	int32_t hour;
+	int32_t min;
+	int32_t sec;
+	int32_t micros;
+	Time::Convert(time_part, hour, min, sec, micros);
+	out_sql = StringUtil::Format("TIMESTAMP '%04d-%02d-%02d %02d:%02d:%02d.%06d +00:00'", year, month, day, hour, min,
+	                             sec, micros);
+	return true;
 }
 
 bool IsNationalCharOracleType(const string &oracle_type_name) {
@@ -191,7 +227,7 @@ bool ConstantToSQL(const Expression &expr, string &out_sql, const string &oracle
 		out_sql = val.ToString();
 		return true;
 	case LogicalTypeId::TIMESTAMP_TZ:
-		return false;
+		return FormatOracleUtcTimestampLiteral(TimestampValue::Get(val), out_sql);
 	case LogicalTypeId::TIMESTAMP:
 	case LogicalTypeId::TIMESTAMP_SEC:
 	case LogicalTypeId::TIMESTAMP_MS:
@@ -200,6 +236,9 @@ bool ConstantToSQL(const Expression &expr, string &out_sql, const string &oracle
 		auto ts_val = TimestampValue::Get(ts_value);
 		if (!ts_val.IsFinite()) {
 			return false;
+		}
+		if (IsOracleTimeZoneType(oracle_type_name)) {
+			return FormatOracleUtcTimestampLiteral(ts_val, out_sql);
 		}
 		date_t date_part;
 		dtime_t time_part;
@@ -475,6 +514,9 @@ bool TryExtractIsNull(Expression &expr, const vector<string> &names, const vecto
 	if (expr_type != ExpressionType::OPERATOR_IS_NULL && expr_type != ExpressionType::OPERATOR_IS_NOT_NULL) {
 		return false;
 	}
+	if (expr.GetExpressionClass() != ExpressionClass::BOUND_OPERATOR) {
+		return false;
+	}
 	auto &op = expr.Cast<BoundOperatorExpression>();
 	const auto &children = op.GetChildren();
 	if (children.size() != 1) {
@@ -498,12 +540,31 @@ bool TryExtractIsNull(Expression &expr, const vector<string> &names, const vecto
 
 bool TryExtractIn(Expression &expr, const vector<string> &names, const vector<ColumnIndex> &column_ids,
                   const vector<bool> &pushdown_eligible, const vector<string> &oracle_type_names, string &out_clause) {
-	if (expr.GetExpressionType() != ExpressionType::COMPARE_IN) {
+	const Expression *in_expr = &expr;
+	bool is_not_in = false;
+	if (expr.GetExpressionType() == ExpressionType::OPERATOR_NOT &&
+	    expr.GetExpressionClass() == ExpressionClass::BOUND_OPERATOR) {
+		const auto &not_op = expr.Cast<BoundOperatorExpression>();
+		const auto &not_children = not_op.GetChildren();
+		if (not_children.size() != 1 || !not_children[0] ||
+		    not_children[0]->GetExpressionType() != ExpressionType::COMPARE_IN) {
+			return false;
+		}
+		in_expr = not_children[0].get();
+		is_not_in = true;
+	}
+	auto expr_type = in_expr->GetExpressionType();
+	if (expr_type == ExpressionType::COMPARE_NOT_IN) {
+		is_not_in = true;
+	} else if (expr_type != ExpressionType::COMPARE_IN) {
 		return false;
 	}
-	auto &op = expr.Cast<BoundOperatorExpression>();
+	if (in_expr->GetExpressionClass() != ExpressionClass::BOUND_OPERATOR) {
+		return false;
+	}
+	const auto &op = in_expr->Cast<BoundOperatorExpression>();
 	const auto &children = op.GetChildren();
-	if (children.size() < 2 || children.size() > 101 || !IsColumnRef(children[0].get())) {
+	if (children.size() < 2 || children.size() > MAX_ORACLE_IN_ELEMENTS + 1 || !IsColumnRef(children[0].get())) {
 		return false;
 	}
 	auto col_idx = GetColumnIndex(children[0].get(), column_ids);
@@ -523,7 +584,8 @@ bool TryExtractIn(Expression &expr, const vector<string> &names, const vector<Co
 		}
 		constants.push_back(std::move(constant_sql));
 	}
-	out_clause = StringUtil::Format("%s IN (%s)", ColumnRefSQL(names[col_idx]).c_str(),
+	const auto *in_op = is_not_in ? "NOT IN" : "IN";
+	out_clause = StringUtil::Format("%s %s (%s)", ColumnRefSQL(names[col_idx]).c_str(), in_op,
 	                                StringUtil::Join(constants, ", ").c_str());
 	return true;
 }
@@ -604,9 +666,176 @@ bool TryExtractLike(Expression &expr, const vector<string> &names, const vector<
 	return false;
 }
 
+bool TryExtractPredicate(Expression &expr, const vector<string> &names, const vector<ColumnIndex> &column_ids,
+                         const vector<bool> &pushdown_eligible, const vector<string> &oracle_type_names,
+                         string &out_clause, idx_t depth = 0) {
+	if (depth > MAX_PUSHDOWN_DEPTH) {
+		return false;
+	}
+	auto expr_type = expr.GetExpressionType();
+	if (expr_type == ExpressionType::CONJUNCTION_OR || expr_type == ExpressionType::CONJUNCTION_AND) {
+		if (expr.GetExpressionClass() != ExpressionClass::BOUND_CONJUNCTION) {
+			return false;
+		}
+		auto &conj = expr.Cast<BoundConjunctionExpression>();
+		const auto &children = conj.GetChildren();
+		if (children.empty()) {
+			return false;
+		}
+		vector<string> parts;
+		parts.reserve(children.size());
+		for (const auto &child : children) {
+			if (!child) {
+				return false;
+			}
+			string child_clause;
+			if (!TryExtractPredicate(*child, names, column_ids, pushdown_eligible, oracle_type_names, child_clause,
+			                         depth + 1)) {
+				return false;
+			}
+			if (child->GetExpressionClass() == ExpressionClass::BOUND_CONJUNCTION) {
+				parts.push_back(std::move(child_clause));
+			} else {
+				parts.push_back("(" + child_clause + ")");
+			}
+		}
+		const char *joiner = expr_type == ExpressionType::CONJUNCTION_OR ? " OR " : " AND ";
+		out_clause = "(" + StringUtil::Join(parts, joiner) + ")";
+		return true;
+	}
+	return TryExtractComparison(expr, names, column_ids, pushdown_eligible, oracle_type_names, out_clause) ||
+	       TryExtractBetween(expr, names, column_ids, pushdown_eligible, oracle_type_names, out_clause) ||
+	       TryExtractIsNull(expr, names, column_ids, pushdown_eligible, out_clause) ||
+	       TryExtractIn(expr, names, column_ids, pushdown_eligible, oracle_type_names, out_clause) ||
+	       TryExtractLike(expr, names, column_ids, pushdown_eligible, oracle_type_names, out_clause);
+}
+
+bool ShouldDeferNullCheckToStats(ClientContext &context, const Expression &expr, const OracleBindData &bind,
+                                 const vector<ColumnIndex> &column_ids) {
+	if (!bind.table_entry) {
+		return false;
+	}
+	auto expr_type = expr.GetExpressionType();
+	if (expr_type != ExpressionType::OPERATOR_IS_NULL && expr_type != ExpressionType::OPERATOR_IS_NOT_NULL) {
+		return false;
+	}
+	if (expr.GetExpressionClass() != ExpressionClass::BOUND_OPERATOR) {
+		return false;
+	}
+	const auto &op = expr.Cast<BoundOperatorExpression>();
+	const auto &children = op.GetChildren();
+	if (children.size() != 1 || !children[0] || !IsColumnRef(children[0].get())) {
+		return false;
+	}
+	auto col_idx = GetColumnIndex(children[0].get(), column_ids);
+	if (col_idx == DConstants::INVALID_INDEX || col_idx >= bind.column_names.size()) {
+		return false;
+	}
+	auto stats = bind.table_entry.get_mutable()->GetStatistics(context, col_idx);
+	return stats && !stats->CanHaveNull();
+}
+
+void ExtractDynamicFilterExpr(const Expression &expr, idx_t bind_col_idx, const OracleBindData &bind,
+                              vector<string> &clauses, idx_t depth) {
+	if (depth > MAX_PUSHDOWN_DEPTH) {
+		return;
+	}
+	if (auto optional_child = ExpressionFilter::GetOptionalFilterChild(expr)) {
+		ExtractDynamicFilterExpr(*optional_child, bind_col_idx, bind, clauses, depth + 1);
+		return;
+	}
+	auto expr_type = expr.GetExpressionType();
+	if (expr_type == ExpressionType::CONJUNCTION_AND) {
+		if (expr.GetExpressionClass() != ExpressionClass::BOUND_CONJUNCTION) {
+			return;
+		}
+		const auto &conj = expr.Cast<BoundConjunctionExpression>();
+		for (const auto &child : conj.GetChildren()) {
+			if (child) {
+				ExtractDynamicFilterExpr(*child, bind_col_idx, bind, clauses, depth + 1);
+			}
+		}
+		return;
+	}
+	if (expr.GetExpressionClass() == ExpressionClass::BOUND_FUNCTION) {
+		const auto &func = expr.Cast<BoundFunctionExpression>();
+		if (!BoundComparisonExpression::IsComparison(expr) || func.GetChildren().size() != 2) {
+			return;
+		}
+		ExpressionType cmp_type = ExpressionType::INVALID;
+		auto const_expr = ExpressionFilter::TryGetColumnConstantComparison(func, cmp_type);
+		if (!const_expr) {
+			return;
+		}
+		string op;
+		switch (cmp_type) {
+		case ExpressionType::COMPARE_EQUAL:
+			op = "=";
+			break;
+		case ExpressionType::COMPARE_GREATERTHAN:
+			op = ">";
+			break;
+		case ExpressionType::COMPARE_GREATERTHANOREQUALTO:
+			op = ">=";
+			break;
+		case ExpressionType::COMPARE_LESSTHAN:
+			op = "<";
+			break;
+		case ExpressionType::COMPARE_LESSTHANOREQUALTO:
+			op = "<=";
+			break;
+		default:
+			return;
+		}
+		const auto &other = (&BoundComparisonExpression::Left(func) == const_expr.get())
+		                        ? BoundComparisonExpression::Right(func)
+		                        : BoundComparisonExpression::Left(func);
+		if (other.GetExpressionClass() != ExpressionClass::BOUND_REF ||
+		    other.Cast<BoundReferenceExpression>().Index() != 0) {
+			return;
+		}
+		auto oracle_type =
+		    bind_col_idx < bind.oracle_type_names.size() ? bind.oracle_type_names[bind_col_idx] : string();
+		string const_sql;
+		if (!ConstantToSQL(*const_expr, const_sql, oracle_type) || const_sql == "NULL") {
+			return;
+		}
+		clauses.push_back(ColumnRefSQL(bind.column_names[bind_col_idx]) + " " + op + " " + const_sql);
+		return;
+	}
+	if (expr_type == ExpressionType::COMPARE_IN) {
+		if (expr.GetExpressionClass() != ExpressionClass::BOUND_OPERATOR) {
+			return;
+		}
+		const auto &op = expr.Cast<BoundOperatorExpression>();
+		const auto &children = op.GetChildren();
+		if (children.size() < 2 || children.size() > MAX_ORACLE_IN_ELEMENTS + 1 || !children[0] ||
+		    children[0]->GetExpressionClass() != ExpressionClass::BOUND_REF ||
+		    children[0]->Cast<BoundReferenceExpression>().Index() != 0) {
+			return;
+		}
+		auto oracle_type =
+		    bind_col_idx < bind.oracle_type_names.size() ? bind.oracle_type_names[bind_col_idx] : string();
+		vector<string> constants;
+		constants.reserve(children.size() - 1);
+		for (idx_t i = 1; i < children.size(); i++) {
+			if (!children[i] || children[i]->GetExpressionType() != ExpressionType::VALUE_CONSTANT) {
+				return;
+			}
+			string constant_sql;
+			if (!ConstantToSQL(*children[i], constant_sql, oracle_type) || constant_sql == "NULL") {
+				return;
+			}
+			constants.push_back(std::move(constant_sql));
+		}
+		clauses.push_back(StringUtil::Format("%s IN (%s)", ColumnRefSQL(bind.column_names[bind_col_idx]).c_str(),
+		                                     StringUtil::Join(constants, ", ").c_str()));
+	}
+}
+
 } // namespace
 
-void OraclePushdownComplexFilter(ClientContext &, LogicalGet &get, FunctionData *bind_data_p,
+void OraclePushdownComplexFilter(ClientContext &context, LogicalGet &get, FunctionData *bind_data_p,
                                  vector<unique_ptr<Expression>> &expressions) {
 	auto &bind = bind_data_p->Cast<OracleBindData>();
 	if (!bind.settings.enable_pushdown) {
@@ -632,16 +861,20 @@ void OraclePushdownComplexFilter(ClientContext &, LogicalGet &get, FunctionData 
 	OraclePushdownPlan plan;
 	plan.clauses = bind.pushdown_clauses;
 	for (auto &expr : expressions) {
+		if (!expr) {
+			continue;
+		}
+		if (ShouldDeferNullCheckToStats(context, *expr, bind, get.GetColumnIds())) {
+			if (bind.settings.debug_show_queries || OracleDebugEnabled()) {
+				fprintf(stderr,
+				        "[oracle] pushdown: deferring null check on NOT NULL column to statistics propagator\n");
+			}
+			plan.residual_expressions.push_back(std::move(expr));
+			continue;
+		}
 		string clause;
-		if (TryExtractComparison(*expr, bind.column_names, get.GetColumnIds(), bind.pushdown_eligible,
-		                         bind.oracle_type_names, clause) ||
-		    TryExtractBetween(*expr, bind.column_names, get.GetColumnIds(), bind.pushdown_eligible,
-		                      bind.oracle_type_names, clause) ||
-		    TryExtractIsNull(*expr, bind.column_names, get.GetColumnIds(), bind.pushdown_eligible, clause) ||
-		    TryExtractIn(*expr, bind.column_names, get.GetColumnIds(), bind.pushdown_eligible, bind.oracle_type_names,
-		                 clause) ||
-		    TryExtractLike(*expr, bind.column_names, get.GetColumnIds(), bind.pushdown_eligible, bind.oracle_type_names,
-		                   clause)) {
+		if (TryExtractPredicate(*expr, bind.column_names, get.GetColumnIds(), bind.pushdown_eligible,
+		                        bind.oracle_type_names, clause)) {
 			if (bind.settings.debug_show_queries || OracleDebugEnabled()) {
 				fprintf(stderr, "[oracle] pushdown: extracted clause: %s\n", clause.c_str());
 			}
@@ -650,7 +883,7 @@ void OraclePushdownComplexFilter(ClientContext &, LogicalGet &get, FunctionData 
 		}
 		if (bind.settings.debug_show_queries || OracleDebugEnabled()) {
 			fprintf(stderr, "[oracle] pushdown: could not extract expression type=%d\n",
-			        (int)expr->GetExpressionType());
+			        static_cast<int>(expr->GetExpressionType()));
 		}
 		plan.residual_expressions.push_back(std::move(expr));
 	}
@@ -662,6 +895,73 @@ void OraclePushdownComplexFilter(ClientContext &, LogicalGet &get, FunctionData 
 		fprintf(stderr, "[oracle] pushdown query: %s\n", bind.query.c_str());
 	}
 	expressions = std::move(plan.residual_expressions);
+}
+
+bool OracleSupportsPushdownType(const FunctionData &bind_data, idx_t col_idx) {
+	const auto &bind = bind_data.Cast<OracleBindData>();
+	return bind.settings.enable_pushdown && col_idx < bind.pushdown_eligible.size() &&
+	       bind.pushdown_eligible[col_idx] && !HasDuplicateColumnNames(bind.original_names) &&
+	       !HasDuplicateColumnNames(bind.column_names);
+}
+
+bool TryExtractOracleDynamicFilters(const OracleBindData &bind, const TableFilterSet &filters,
+                                    const vector<ColumnIndex> &column_indexes, vector<string> &out_clauses) {
+	if (!bind.settings.enable_pushdown || HasDuplicateColumnNames(bind.original_names) ||
+	    HasDuplicateColumnNames(bind.column_names)) {
+		return false;
+	}
+
+	for (const auto &entry : filters) {
+		if (!entry.GetIndex().IsValid()) {
+			continue;
+		}
+		auto col_pos = entry.GetIndex().GetIndex();
+		if (col_pos >= column_indexes.size() || column_indexes[col_pos].IsVirtualColumn() ||
+		    !column_indexes[col_pos].HasPrimaryIndex()) {
+			continue;
+		}
+		auto bind_col_idx = column_indexes[col_pos].GetPrimaryIndex();
+		if (!CanPushdownColumn(bind_col_idx, bind.column_names, bind.pushdown_eligible)) {
+			continue;
+		}
+		const auto &filter = entry.Filter();
+		if (filter.filter_type != TableFilterType::EXPRESSION_FILTER) {
+			continue;
+		}
+		const auto &expr_filter = filter.Cast<ExpressionFilter>();
+		if (!expr_filter.expr || expr_filter.column_indexes.size() > 1) {
+			continue;
+		}
+		vector<string> extracted;
+		ExtractDynamicFilterExpr(*expr_filter.expr, bind_col_idx, bind, extracted, 0);
+		for (auto &clause : extracted) {
+			if (std::find(bind.pushdown_clauses.begin(), bind.pushdown_clauses.end(), clause) !=
+			        bind.pushdown_clauses.end() ||
+			    std::find(out_clauses.begin(), out_clauses.end(), clause) != out_clauses.end()) {
+				continue;
+			}
+			out_clauses.push_back(std::move(clause));
+		}
+	}
+
+	return !out_clauses.empty();
+}
+
+void StripOptionalAndCollectStaticExpressions(const Expression &expr, vector<unique_ptr<Expression>> &out) {
+	if (ExpressionFilter::IsOptionalExpression(expr)) {
+		return;
+	}
+	if (expr.GetExpressionClass() == ExpressionClass::BOUND_CONJUNCTION &&
+	    expr.GetExpressionType() == ExpressionType::CONJUNCTION_AND) {
+		const auto &conj = expr.Cast<BoundConjunctionExpression>();
+		for (const auto &child : conj.GetChildren()) {
+			if (child) {
+				StripOptionalAndCollectStaticExpressions(*child, out);
+			}
+		}
+		return;
+	}
+	out.push_back(expr.Copy());
 }
 
 } // namespace duckdb

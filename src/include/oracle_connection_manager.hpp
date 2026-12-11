@@ -72,11 +72,20 @@ struct OracleConnectionHandle {
 		unusable = true;
 	}
 
+	void MarkTransactionDirty() noexcept {
+		transaction_dirty = true;
+	}
+
+	void ClearTransactionDirty() noexcept {
+		transaction_dirty = false;
+	}
+
 private:
 	std::shared_ptr<OracleConnectionPool> pool;
 	std::shared_ptr<OracleContext> ctx;
 	idx_t pool_generation;
 	bool unusable = false;
+	bool transaction_dirty = false;
 };
 
 class OracleConnectionManager {

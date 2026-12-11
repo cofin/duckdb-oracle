@@ -1,6 +1,7 @@
 #pragma once
 
 #include "duckdb/catalog/catalog_entry/table_catalog_entry.hpp"
+#include "duckdb/common/case_insensitive_map.hpp"
 #include "duckdb/common/string_util.hpp"
 #include "oracle_catalog_state.hpp"
 #include "oracle_type_registry.hpp"
@@ -26,10 +27,18 @@ public:
 	const string &GetTableName() const {
 		return table_name;
 	}
+	const vector<OracleColumnMetadata> &GetColumnMetadata() const {
+		return column_metadata;
+	}
 
 	static unique_ptr<OracleTableEntry> Create(Catalog &catalog, SchemaCatalogEntry &schema, const string &schema_name,
 	                                           const string &table_name, shared_ptr<OracleCatalogState> state,
 	                                           const string &duckdb_entry_name = "");
+	static vector<unique_ptr<OracleTableEntry>> CreateBulk(Catalog &catalog, SchemaCatalogEntry &schema,
+	                                                       const string &oracle_schema,
+	                                                       const vector<string> &object_names,
+	                                                       const shared_ptr<OracleCatalogState> &state,
+	                                                       case_insensitive_set_t &unresolvable_entries);
 
 private:
 	ColumnList columns;

@@ -27,6 +27,7 @@ set(EXTENSION_SOURCES
     src/oracle_secret.cpp
     src/oracle_scan.cpp
     src/oracle_pushdown.cpp
+    src/oracle_optimizer.cpp
     src/oracle_functions.cpp
     src/oracle_settings.cpp
     src/oracle_type_conversion.cpp

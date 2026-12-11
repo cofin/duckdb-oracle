@@ -6,7 +6,7 @@ title: "Add OracleBindData pushdown fields, unified SQL assembly, capped prefetc
 description: "Extend OracleBindData for LIMIT, OFFSET, ORDER BY, aggregate, DISTINCT, and base-table parallel metadata; centralize Oracle SQL generation in BuildOracleScanQuery; cap OCI_ATTR_PREFETCH_ROWS and fetch_size on pushed LIMIT; extract dynamic HashJoin filters in OracleInitGlobal; and add a defensive fallback ExpressionExecutor for static table_filters."
 worksheet_format: full
 status: draft
-state: pending
+state: completed
 priority: P1
 verification_strategy: behavior_tdd
 depends_on:
@@ -36,7 +36,7 @@ last_verified_commit: null
 verification_evidence: null
 created_at: 2026-12-11T01:56:26Z
 updated_at: 2026-12-11T01:56:26Z
-commit: null
+commit: d90772d
 sources:
   - id: table-func-hdr
     resource: repo:src/include/oracle_table_function.hpp::OracleBindData
@@ -51,6 +51,7 @@ sources:
     resource: repo:duckdb/src/include/duckdb/execution/operator/scan/physical_table_scan.hpp::PhysicalTableScan
     title: "PhysicalTableScan static table_filters inspection seam"
 tags: [oracle, scan, optimizer, dynamic-join, prefetch]
+completed_at: 2026-12-11T17:00:56Z
 ---
 
 # Add OracleBindData pushdown fields, unified SQL assembly, capped prefetch, dynamic join filter wiring, and fallback ExpressionExecutor
@@ -175,3 +176,9 @@ Out of scope: `OracleOptimizerExtension` itself (owned by `t06`), parallel `Orac
 - [ ] `make release && make lint && make test-unit` exits `0`.
 
 ## Notes & Discoveries
+
+- Verification environment notes:
+  - `make format-check` (`make lint`) attempts to create DuckDB's `format_venv` via `pip install black==24.*`, which fails in the offline sandbox; verified formatting directly with `clang-format --dry-run --Werror src/include/oracle_table_function.hpp src/oracle_scan.cpp` (exit `0`).
+  - `make tidy-check` failed on an unrelated concurrent-worker file (`src/storage/oracle_write.cpp:1688:1: null character ignored`); verified owned files directly with `clang-tidy -header-filter='.../src/.*' -p=build/tidy src/oracle_scan.cpp` (exit `0`, zero warnings/errors).
+  - `CCACHE_DISABLE=1 make release` and `make test-unit` (17 passed, 0 skipped) both exited `0`.
+  - Live Oracle end-to-end verification of pushed `LIMIT`/`OFFSET`/`ORDER BY`/`DISTINCT`/aggregate SQL, dynamic HashJoin filter extraction, and `disabled_optimizers = 'extension'` fallback filtering is deferred to downstream tasks (`t06`, `t09`) and the end-of-chapter `make integration` pass.

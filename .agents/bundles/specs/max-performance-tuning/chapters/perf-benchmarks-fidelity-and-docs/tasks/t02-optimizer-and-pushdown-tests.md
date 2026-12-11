@@ -6,7 +6,7 @@ title: "OptimizerExtension, Expanded Filter & Dynamic HashJoin Pushdown Regressi
 description: "Add live Oracle integration regressions in pushdown.test covering LIMIT, TopN, COUNT/MIN/MAX/GROUP BY/DISTINCT OptimizerExtension rewrites, recursive OR, NULL-safe NOT IN, IN(150)/IN(1005), UTC TIMESTAMP_TZ, and dynamic HashJoin semi-join bounds."
 status: draft
 worksheet_format: compact
-state: pending
+state: completed
 priority: P1
 verification_strategy: integration_acceptance
 depends_on: []
@@ -30,7 +30,7 @@ generated:
   by: "agent:bb-planner"
   at: "2026-12-11T01:58:00Z"
 created_at: "2026-12-11T01:58:00Z"
-commit: null
+commit: f2d9284
 tags: [oracle, duckdb, pushdown, optimizer, testing]
 sources:
   - id: pushdown-test
@@ -42,6 +42,7 @@ sources:
   - id: duckdb-opt
     resource: "repo:duckdb/src/include/duckdb/optimizer/optimizer_extension.hpp::OptimizerExtension"
     title: "DuckDB v2.0.1 OptimizerExtension registration and plan hook"
+completed_at: 2026-12-11T17:52:57Z
 ---
 
 # OptimizerExtension, Expanded Filter & Dynamic HashJoin Pushdown Regression Tests
@@ -112,3 +113,8 @@ Verify Chapter 2's `OracleOptimizerExtension` (`LIMIT`, `TopN`, exact aggregates
 - [ ] `test/integration_tests/oracle/pushdown.test` verifies `LIMIT`, `TopN`, `COUNT(*)`/`COUNT(col)`/`MIN`/`MAX`/`GROUP BY`/`DISTINCT`, recursive `OR`, `''` guard inside `OR`, NULL-safe `NOT IN`, `IN(150)` + literal `IN(1005)` fallback, UTC `TIMESTAMP_TZ`, and dynamic HashJoin semi-join bounds (with gathered stats on `PUSHDOWN_OPT_PROBE` and `DECIMAL(10,0)` `probe_keys`) with exact `ora_pushdown_on` vs `ora_pushdown_off` parity.
 - [ ] All pushed-down SQL shapes are confirmed via `oracle_debug_last_query()` while `oracle_query` raw SQL remains unrewritten.
 - [ ] All created temporary and Oracle tables are cleaned up, offline `make test-unit` exits `0`, and live integration passes at the Chapter 3 recovery checkpoint.
+
+## Notes & Discoveries
+
+- **Chapter 2 defect flagged for Chapter 3 recovery checkpoint (`src/oracle_optimizer.cpp::TryPushdownDistinct`)**: In DuckDB v2.0.1 (`duckdb/src/planner/binder/query_node/plan_select_node.cpp:224-230`), `SELECT DISTINCT ...` always inserts a `LogicalProjection` between `LogicalDistinct` and `LogicalGet` (verified via `SET explain_output = 'OPTIMIZED_ONLY'` on local tables, `range()`, `duckdb_tables()`, and `Parquet Scan`). `src/oracle_optimizer.cpp:445` calls `TryGetOracleGet(*distinct.children[0], get, bind)` instead of `TryMatchScanOrProjection(*distinct.children[0], get, bind, proj)`, so `TryPushdownDistinct` never matches `SELECT DISTINCT category FROM ... ORDER BY category NULLS LAST`. Production C++ files are outside `t02` scope (`files: []`), so the regression assertion (`contains(oracle_debug_last_query(), 'SELECT DISTINCT')`) is intentionally preserved in `test/integration_tests/oracle/pushdown.test` to catch and verify the fix at the Chapter 3 recovery checkpoint.
+- **Deferred live Oracle check**: Per `t02` Step 1 verification rules, live Oracle 23ai execution against `duckdb-oracle-test-db` is deferred to the consolidated Chapter 3 recovery checkpoint to avoid container contention across parallel Step 1 workers. All 51 added SQL result assertions were validated locally against `./build/release/duckdb` (`v2.0.1`) using matching column types (`DECIMAL(10,0)`, `DECIMAL(10,2)`, `VARCHAR`, UTC `TIMESTAMP`), and `test/integration_tests/oracle/pushdown.test` passed SQLLogicTest syntax/quoting/column-count checks alongside `make lint` and `make test-unit`.

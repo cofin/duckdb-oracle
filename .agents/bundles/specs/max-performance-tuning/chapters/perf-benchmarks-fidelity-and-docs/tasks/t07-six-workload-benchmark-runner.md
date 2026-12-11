@@ -6,7 +6,7 @@ title: "Reproducible 6-Workload Oracle Benchmark Runner"
 description: "Author executable scripts/benchmark_oracle.sh measuring median/p95 latency and throughput across all six target workloads against ./build/release/duckdb with optional JSON export and before/after speedup comparison."
 status: draft
 worksheet_format: compact
-state: pending
+state: completed
 priority: P1
 verification_strategy: integration_acceptance
 depends_on:
@@ -31,7 +31,7 @@ generated:
   by: "agent:bb-planner"
   at: "2026-12-11T01:58:00Z"
 created_at: "2026-12-11T01:58:00Z"
-commit: null
+commit: f2d9284
 tags: [oracle, benchmarks, scripts, performance, testing]
 sources:
   - id: integration-script
@@ -43,6 +43,7 @@ sources:
   - id: research-perf
     resource: "repo:.agents/bundles/research/performance-20pct-optimization_20261211.md"
     title: "Maximum Non-Breaking Performance Optimization Audit (2x-10x+)"
+completed_at: 2026-12-11T18:13:16Z
 ---
 
 # Reproducible 6-Workload Oracle Benchmark Runner
@@ -103,6 +104,12 @@ Create an executable, self-contained `scripts/benchmark_oracle.sh` benchmark run
 
 ## Acceptance Criteria
 
-- [ ] `scripts/benchmark_oracle.sh` is executable, passes `bash -n`, supports `--conn`, `--parallel-conn`, `--duckdb-bin`, `--iterations`, `--warmup`, `--rows`, `--write-rows`, `--json-out`, `--compare`, `--keep-container`, and `--help`, and never logs credentials.
-- [ ] All six workloads (`warm_point_lookups`, `bulk_single_stream_scan`, `parallel_large_table_scan`, `analytical_pushdown_and_join`, `batched_insert_write`, `catalog_attach_and_show_tables`) run cleanly against `./build/release/duckdb` with table and container cleanup on `EXIT`.
-- [ ] Both verification commands exit `0`.
+- [x] `scripts/benchmark_oracle.sh` is executable, passes `bash -n`, supports `--conn`, `--parallel-conn`, `--duckdb-bin`, `--iterations`, `--warmup`, `--rows`, `--write-rows`, `--json-out`, `--compare`, `--keep-container`, and `--help`, and never logs credentials.
+- [x] All six workloads (`warm_point_lookups`, `bulk_single_stream_scan`, `parallel_large_table_scan`, `analytical_pushdown_and_join`, `batched_insert_write`, `catalog_attach_and_show_tables`) run cleanly against `./build/release/duckdb` with table and container cleanup on `EXIT`.
+- [x] Both verification commands exit `0`.
+
+## Notes & Discoveries
+
+- Host checkouts created with restrictive umask (`0750` on `test/integration_tests/init_sql`) prevent the Oracle container user (`uid=54321(oracle)`) from listing a directly bind-mounted `/container-entrypoint-initdb.d`, silently skipping `01_setup.sql` and leaving `duckdb_parallel` uncreated (`ORA-01017`). `scripts/benchmark_oracle.sh` stages `test/integration_tests/init_sql/*.sql` into a `mktemp -d` directory (`0755` dir, `0644` files) mounted read-only and removes the staging directory on `EXIT`. Note that `scripts/test_integration.sh` mounts `test/integration_tests/init_sql` directly and may encounter the same host-umask issue on `0750` checkouts.
+- `DBMS_STATS.GATHER_TABLE_STATS(..., estimate_percent => 100)` is used during fixture setup so `bench_part` always records exact `NUM_ROWS = rows`, avoiding `AUTO_SAMPLE_SIZE` estimates falling just below the `100000`-row parallel `AS OF SCN` scan threshold.
+- Live smoke verification (`--iterations 2 --warmup 1 --rows 100000 --write-rows 5000` on `gvenzl/oracle-free:23-slim-faststart`) measured `parallel_large_table_scan` at `1.82x-2.06x` (`AS OF SCN`, ~`3.75M-4.05M rows/s`), `analytical_pushdown_and_join` at `4.22x-4.39x` vs `oracle_enable_pushdown = false`, `bulk_single_stream_scan` at `725k-803k rows/s`, and `batched_insert_write` at `237k-250k rows/s`.

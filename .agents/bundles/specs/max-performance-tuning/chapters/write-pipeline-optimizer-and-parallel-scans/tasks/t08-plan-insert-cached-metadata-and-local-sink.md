@@ -6,7 +6,7 @@ title: "Wire cached PlanInsert column metadata and OracleInsertLocalState off-lo
 description: "Pass OracleTableEntry::GetColumnMetadata() from OracleCatalog::PlanInsert into PhysicalOracleInsert and OracleWriteBindData, and store OracleWriteLocalState inside OracleInsertLocalState so PhysicalOracleInsert::Sink formats chunks outside sink_lock."
 worksheet_format: full
 status: draft
-state: pending
+state: completed
 priority: P1
 verification_strategy: behavior_tdd
 depends_on:
@@ -39,7 +39,7 @@ last_verified_commit: null
 verification_evidence: null
 created_at: 2026-12-11T01:56:26Z
 updated_at: 2026-12-11T01:56:26Z
-commit: null
+commit: d90772d
 sources:
   - id: oracle-insert-hdr
     resource: repo:src/include/oracle_insert.hpp::PhysicalOracleInsert
@@ -54,6 +54,7 @@ sources:
     resource: repo:src/include/oracle_write.hpp::OracleWriteBindData
     title: "Write bind data and local formatting state"
 tags: [oracle, insert, write, metadata, performance]
+completed_at: 2026-12-11T17:17:39Z
 ---
 
 # Wire cached PlanInsert column metadata and OracleInsertLocalState off-lock chunk formatting
@@ -134,3 +135,7 @@ Out of scope: modifying `OracleSchemaEntry::Scan` or `OracleCatalog::Initialize`
 - [ ] `make release && make lint && make test-unit` exits `0`.
 
 ## Notes & Discoveries
+
+- Verified offline build (`CCACHE_DISABLE=1 make release`), offline unit tests (`make test-unit`: 17 passed, 0 skipped), `clang-format --dry-run --Werror` on all owned and repo sources, and `CCACHE_DISABLE=1 make tidy-check` (16/16 files clean).
+- `make lint` invokes DuckDB's `format_venv` pip download (`black==24.*`), which fails in the offline sandbox; used `clang-format --dry-run --Werror ... && CCACHE_DISABLE=1 make tidy-check` per `AGENTS.md`.
+- Live Oracle verification for attached `INSERT` metadata elimination and multi-chunk statement-atomic rollback on formatting errors is deferred to Chapter 3 integration tests.

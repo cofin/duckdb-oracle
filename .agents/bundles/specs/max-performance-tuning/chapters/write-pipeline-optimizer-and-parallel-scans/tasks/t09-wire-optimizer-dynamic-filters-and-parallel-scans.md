@@ -6,7 +6,7 @@ title: "Register OracleOptimizerExtension and wire filter_pushdown, supports_pus
 description: "Invoke RegisterOracleOptimizerExtension from RegisterOracleExtensionOptions, populate base-table and session-owner fields on attached OracleBindData, and wire filter_pushdown = true, filter_prune = false, supports_pushdown_type = OracleSupportsPushdownType, INITIALIZE_ON_EXECUTE, and init_local = OracleInitLocal on attached table scans and oracle_scan."
 worksheet_format: compact
 status: draft
-state: pending
+state: completed
 priority: P1
 verification_strategy: integration_acceptance
 depends_on:
@@ -38,7 +38,7 @@ last_verified_commit: null
 verification_evidence: null
 created_at: 2026-12-11T01:56:26Z
 updated_at: 2026-12-11T01:56:26Z
-commit: null
+commit: d90772d
 sources:
   - id: oracle-settings
     resource: repo:src/oracle_settings.cpp::RegisterOracleExtensionOptions
@@ -56,6 +56,7 @@ sources:
     resource: repo:test/unit_tests/oracle/test_tuning_settings.test
     title: "Pinned default assertions for all nine Oracle tuning settings"
 tags: [oracle, optimizer, pushdown, parallel-scan, wiring]
+completed_at: 2026-12-11T17:17:34Z
 ---
 
 # Register OracleOptimizerExtension and wire filter_pushdown, supports_pushdown_type, and OracleInitLocal on scans

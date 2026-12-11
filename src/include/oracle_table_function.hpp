@@ -2,16 +2,13 @@
 
 #include "duckdb.hpp"
 #include "duckdb/common/insertion_order_preserving_map.hpp"
-#include "duckdb/planner/logical_operator.hpp"
-#include "duckdb/planner/operator/logical_get.hpp"
 #include "duckdb/storage/statistics/node_statistics.hpp"
 #include "oracle_oci_api.hpp"
 #include "oracle_settings.hpp"
-#include "oracle_connection_manager.hpp"
-#include "oracle_utils.hpp"
 
 namespace duckdb {
 
+class OracleCatalogState;
 class TableCatalogEntry;
 
 struct OracleBindData : public FunctionData {
@@ -34,6 +31,18 @@ struct OracleBindData : public FunctionData {
 	OracleSettings settings;
 	optional_ptr<TableCatalogEntry> table_entry;
 	optional_idx estimated_rows;
+	optional_idx pushed_limit;
+	optional_idx pushed_offset;
+	vector<string> pushed_order_by;
+	vector<string> pushed_select_exprs;
+	vector<string> pushed_group_by;
+	bool pushed_distinct = false;
+	bool has_pushed_aggregate = false;
+	bool is_base_table = false;
+	bool owner_is_session_user = false;
+	string schema_name;
+	string table_name;
+	shared_ptr<OracleCatalogState> catalog_state;
 
 	OracleBindData();
 
@@ -41,35 +50,8 @@ struct OracleBindData : public FunctionData {
 	bool Equals(const FunctionData &other) const override;
 };
 
-struct OracleScanState : public GlobalTableFunctionState {
-	std::shared_ptr<OracleConnectionHandle> conn_handle;
-	vector<vector<char>> buffers;
-	vector<vector<sb2>> indicators;
-	vector<vector<ub2>> return_lens;
-	vector<OCIDefine *> defines;
-	OCIStmtPtr stmt;
-	OCIError *err = nullptr;
-	vector<idx_t> column_mapping;
-	vector<idx_t> active_bind_cols;
-	vector<idx_t> output_to_active_idx;
-	vector<string> active_col_names;
-	vector<string> active_oracle_types;
-	string executed_query;
-	idx_t fetch_size = STANDARD_VECTOR_SIZE;
-	bool executed = false;
-	bool finished = false;
-
-	explicit OracleScanState(idx_t column_count) {
-		buffers.resize(column_count);
-		defines.assign(column_count, nullptr);
-		indicators.resize(column_count);
-		return_lens.resize(column_count);
-	}
-
-	idx_t MaxThreads() const override {
-		return 1; // streaming cursor per scan
-	}
-};
+string BuildOracleScanQuery(const OracleBindData &bind, const vector<idx_t> &active_bind_cols,
+                            const vector<string> &extra_where_clauses = {}, const string &from_override = "");
 
 BindInfo OracleGetBindInfo(TableFunctionGetBindInfoInput &input);
 
@@ -79,14 +61,17 @@ unique_ptr<NodeStatistics> OracleCardinality(ClientContext &context, const Funct
 
 InsertionOrderPreservingMap<string> OracleToString(TableFunctionToStringInput &input);
 
-void OracleQueryFunction(ClientContext &context, TableFunctionInput &data, DataChunk &output);
-
-unique_ptr<GlobalTableFunctionState> OracleInitGlobal(ClientContext &context, TableFunctionInitInput &input);
-
 unique_ptr<FunctionData> OracleScanBind(ClientContext &context, TableFunctionBindInput &input,
                                         vector<LogicalType> &return_types, vector<Identifier> &names);
 
 unique_ptr<FunctionData> OracleQueryBind(ClientContext &context, TableFunctionBindInput &input,
                                          vector<LogicalType> &return_types, vector<Identifier> &names);
+
+unique_ptr<GlobalTableFunctionState> OracleInitGlobal(ClientContext &context, TableFunctionInitInput &input);
+
+unique_ptr<LocalTableFunctionState> OracleInitLocal(ExecutionContext &context, TableFunctionInitInput &input,
+                                                    GlobalTableFunctionState *global_state);
+
+void OracleQueryFunction(ClientContext &context, TableFunctionInput &data, DataChunk &output);
 
 } // namespace duckdb

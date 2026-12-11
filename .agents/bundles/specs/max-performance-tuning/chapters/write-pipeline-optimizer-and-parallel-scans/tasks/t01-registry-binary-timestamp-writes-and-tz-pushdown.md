@@ -6,7 +6,7 @@ title: "Enable binary TIMESTAMP write bind types and TIMESTAMP_TZ/LTZ pushdown i
 description: "Configure OracleTypeRegistry::ResolveWrite to select SQLT_TIMESTAMP, SQLT_TIMESTAMP_TZ, and SQLT_TIMESTAMP_LTZ for temporal writes while preserving ADR-002 decimal text rules, and mark TIMESTAMP_TZ and TIMESTAMP_LTZ pushdown_eligible in ResolveMetadata and ResolveOciDescribe."
 worksheet_format: compact
 status: draft
-state: pending
+state: completed
 priority: P1
 verification_strategy: behavior_tdd
 depends_on: []
@@ -33,7 +33,7 @@ last_verified_commit: null
 verification_evidence: null
 created_at: 2026-12-11T01:56:26Z
 updated_at: 2026-12-11T01:56:26Z
-commit: null
+commit: d90772d
 sources:
   - id: type-reg
     resource: repo:src/oracle_type_registry.cpp::OracleTypeRegistry::ResolveWrite
@@ -42,6 +42,7 @@ sources:
     resource: repo:.agents/bundles/knowledge/decisions/adr-002-oracle-number-mapping.md
     title: "ADR-002: Decimal text write binding for FLOAT/DOUBLE targeting NUMBER"
 tags: [oracle, type-registry, write, pushdown, timestamp]
+completed_at: 2026-12-11T16:46:55Z
 ---
 
 # Enable binary TIMESTAMP write bind types and TIMESTAMP_TZ/LTZ pushdown in OracleTypeRegistry

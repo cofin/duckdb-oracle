@@ -1,4 +1,5 @@
 #include "oracle_settings.hpp"
+#include "oracle_optimizer.hpp"
 #include "oracle_storage_extension.hpp"
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/limits.hpp"
@@ -291,6 +292,7 @@ void RegisterOracleExtensionOptions(DBConfig &config) {
 	    LogicalType::VARCHAR, Value("DOUBLE"), ValidateNumberAsOption);
 
 	StorageExtension::Register(config, "oracle", CreateOracleStorageExtension());
+	RegisterOracleOptimizerExtension(config);
 }
 
 } // namespace duckdb

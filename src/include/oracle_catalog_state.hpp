@@ -43,7 +43,7 @@ public:
 	    : connection_string(std::move(connection_string_p)), wallet_path(std::move(wallet_path_p)) {
 	}
 
-	void Connect();
+	void InitializeMetadata();
 	OracleResult ExecuteMetadataQuery(const std::string &query);
 	OracleResult ExecuteMetadataQueryWithStringBinds(const std::string &query,
 	                                                 const std::vector<std::string> &bind_values);
@@ -57,21 +57,21 @@ public:
 	static void ClearAllCaches();
 	static shared_ptr<OracleCatalogState> LookupByAlias(const string &alias);
 
-	OracleSettings settings;
-	string wallet_path;
-
 	// Current schema detection
 	void DetectCurrentSchema();
 	string GetCurrentSchema() const;
+	string GetSessionUser() const;
+	bool IsSessionUserOwner(const string &owner) const;
 
 	// Oracle version detection
-	void DetectOracleVersion();
 	OracleVersionInfo GetVersionInfo();
 
 	// Metadata enumeration
 	vector<string> ListSchemas();
 	vector<string> ListObjects(const string &schema, const string &object_types);
 	OraclePartitionMetadata LoadPartitionMetadata(const string &schema, const string &table);
+	OraclePartitionMetadata LoadPartitionMetadataWithConnection(OracleConnection &conn, const string &schema,
+	                                                            const string &table);
 
 	// Synonym resolution (returns empty pair if not found)
 	pair<string, string> ResolveSynonym(const string &schema, const string &synonym_name, bool &found);
@@ -82,13 +82,16 @@ public:
 	string GetRealSchemaName(const string &name);
 
 	const string connection_string;
+	string wallet_path;
+	OracleSettings settings;
 
 private:
-	void DetectOracleVersionInternal();
+	bool ProbeOracleVersionWithConnection(OracleConnection &conn, OracleVersionInfo &out_version) const;
 
 	mutable std::mutex lock;
 	string configured_current_schema;
 	string current_schema;
+	string session_user;
 	OracleVersionInfo version_info;
 	bool version_detected = false;
 	vector<string> schema_cache;

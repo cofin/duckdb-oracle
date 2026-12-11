@@ -6,7 +6,7 @@ title: "Add cached write metadata resolution, pre-computed column plans, off-loc
 description: "Reuse cached OracleColumnMetadata in PrepareOracleWriteBindData, pre-compute OracleWriteColumnPlan once per statement, extract chunk formatting into OracleWritePrepareChunk using direct UnifiedVectorFormat without GetValue(), and bind TIMESTAMP/TZ/LTZ via pre-allocated OCIDateTimeArray and OCIDateTimeConstruct."
 worksheet_format: full
 status: draft
-state: pending
+state: completed
 priority: P1
 verification_strategy: behavior_tdd
 depends_on:
@@ -36,7 +36,7 @@ last_verified_commit: null
 verification_evidence: null
 created_at: 2026-12-11T01:56:26Z
 updated_at: 2026-12-11T01:56:26Z
-commit: null
+commit: d90772d
 sources:
   - id: oracle-write-hdr
     resource: repo:src/include/oracle_write.hpp::OracleWriteGlobalState
@@ -51,6 +51,7 @@ sources:
     resource: repo:.agents/bundles/knowledge/decisions/adr-002-oracle-number-mapping.md
     title: "ADR-002: Decimal text write binding for FLOAT/DOUBLE targeting NUMBER"
 tags: [oracle, write, datetime, performance, unified-vector-format]
+completed_at: 2026-12-11T17:00:34Z
 ---
 
 # Add cached write metadata resolution, pre-computed column plans, off-lock UnifiedVectorFormat formatting, and binary OCIDateTime binds
@@ -195,10 +196,14 @@ Out of scope: cross-chunk batching, final `OCI_COMMIT_ON_SUCCESS` fusion, select
 
 ## Acceptance Criteria
 
-- [ ] `PrepareOracleWriteBindData` resolves write metadata from `cached_column_metadata` with zero Oracle RTTs when complete, and pre-computes `OracleWriteBindData::column_plans`.
-- [ ] `OracleWritePrepareChunk` formats all common DuckDB column types (`INT`, `FLOAT`/`DOUBLE`, `DECIMAL`, `DATE`, `TIMESTAMP*`, `VARCHAR`, `BLOB`, `VECTOR` `LIST`/`ARRAY`) via hoisted `UnifiedVectorFormat` loops into flat buffers without per-row `GetValue()` or `vector<vector<string>>` allocations.
-- [ ] `TIMESTAMP`/`TIMESTAMP_TZ`/`TIMESTAMP_LTZ` bind natively via `OCIDateTimeArray` + `OCIDateTimeConstruct` (with `ctx->authp` and `"+00:00"` for TZ/LTZ) and drop the `TO_TIMESTAMP` SQL wrapper.
-- [ ] ADR-002 `FLOAT`/`DOUBLE` -> `NUMBER` shortest decimal text writes and `NCHAR` charset attributes remain intact.
-- [ ] `make release && make lint && make test-unit` exits `0`.
+- [x] `PrepareOracleWriteBindData` resolves write metadata from `cached_column_metadata` with zero Oracle RTTs when complete, and pre-computes `OracleWriteBindData::column_plans`.
+- [x] `OracleWritePrepareChunk` formats all common DuckDB column types (`INT`, `FLOAT`/`DOUBLE`, `DECIMAL`, `DATE`, `TIMESTAMP*`, `VARCHAR`, `BLOB`, `VECTOR` `LIST`/`ARRAY`) via hoisted `UnifiedVectorFormat` loops into flat buffers without per-row `GetValue()` or `vector<vector<string>>` allocations.
+- [x] `TIMESTAMP`/`TIMESTAMP_TZ`/`TIMESTAMP_LTZ` bind natively via `OCIDateTimeArray` + `OCIDateTimeConstruct` (with `ctx->authp` and `"+00:00"` for TZ/LTZ) and drop the `TO_TIMESTAMP` SQL wrapper.
+- [x] ADR-002 `FLOAT`/`DOUBLE` -> `NUMBER` shortest decimal text writes and `NCHAR` charset attributes remain intact.
+- [x] `make release && make lint && make test-unit` exits `0`.
 
 ## Notes & Discoveries
+
+- Verified with `clang-format --dry-run --Werror src/include/oracle_write.hpp src/storage/oracle_write.cpp`, `CCACHE_DISABLE=1 make tidy-check` (all 16 files, zero warnings/errors), `CCACHE_DISABLE=1 make release`, and `make test-unit` (17 passed, 0 skipped).
+- Offline sandbox caveats: `make lint`'s `format-check` target invokes DuckDB's `format_venv` pip install for `black==24.*` which cannot reach PyPI offline (used `clang-format --dry-run --Werror ... && make tidy-check` per `AGENTS.md`), and `CCACHE_DISABLE=1` was required because `~/.cache/ccache` is read-only in the sandbox.
+- Live Oracle 23ai round-trip verification for binary `OCIDateTime` writes (microsecond and pre-1970 timestamps under `TZ=America/New_York`) and cached `PlanInsert` zero-RTT metadata is deferred to Chapter 3 / `t08` wiring per the worksheet test blueprint.

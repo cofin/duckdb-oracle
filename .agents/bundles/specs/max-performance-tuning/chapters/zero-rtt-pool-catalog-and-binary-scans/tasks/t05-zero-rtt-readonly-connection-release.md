@@ -6,7 +6,7 @@ title: "Skip read-only OCITransRollback RTT via transaction_dirty and zero-RTT O
 description: "Track transaction_dirty on OracleConnectionHandle and query local zero-RTT OCI_ATTR_TRANSACTION_IN_PROGRESS (ub4 on OCI_HTYPE_SESSION) in ~OracleConnectionHandle so clean read-only releases skip OCITransRollback."
 worksheet_format: full
 status: draft
-state: pending
+state: completed
 priority: P1
 verification_strategy: behavior_tdd
 depends_on:
@@ -28,7 +28,7 @@ blocked_reason: null
 unblock_condition: null
 next_step: null
 created_at: 2026-12-11T01:56:26Z
-commit: null
+commit: d90772d
 tags: [oracle, oci, pooling, zero-rtt, lifecycle]
 sources:
   - id: conn-mgr-hdr
@@ -40,6 +40,7 @@ sources:
   - id: sibling-spec
     resource: repo:.agents/bundles/specs/encoding-reliability-and-cleanup/spec.md
     title: "Prerequisite specification establishing atomic pool->stale, last_used, 30s idle OCIPing, and checkout sync"
+completed_at: 2026-12-11T16:25:50Z
 ---
 
 # Skip read-only OCITransRollback RTT via transaction_dirty and zero-RTT OCI_ATTR_TRANSACTION_IN_PROGRESS
@@ -133,3 +134,4 @@ make test-unit
 ## Notes & Discoveries
 
 - `OCI_ATTR_TRANSACTION_IN_PROGRESS` (`484`) is evaluated locally in client OCI session state with zero network round-trip.
+- Offline sandbox verification: `make lint` fails in `duckdb/Makefile` `format_venv` (`black==24.*` unavailable offline); verified via the documented `AGENTS.md` offline command `clang-format --dry-run --Werror src/*.cpp src/storage/*.cpp src/include/*.hpp && make tidy-check` (0 errors across all 16 files), `make release` (exit 0), and `make test-unit` (17 passed, 0 skipped). Live Oracle integration tests (`test_connection_pool_lifecycle.test`, `write_rollback.test`) remain deferred to the chapter checkpoint.

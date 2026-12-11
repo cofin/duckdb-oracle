@@ -6,7 +6,7 @@ title: "Convert numeric oracle_debug_stats counters to lock-free std::atomic<idx
 description: "Replace the global mutex protecting all 11 numeric counters in oracle_debug_stats with lock-free std::atomic<idx_t> fetch_add and compare_exchange_weak max updates while keeping a narrow mutex only for last_query."
 worksheet_format: full
 status: draft
-state: pending
+state: completed
 priority: P1
 verification_strategy: characterization
 depends_on: []
@@ -27,7 +27,7 @@ blocked_reason: null
 unblock_condition: null
 next_step: null
 created_at: 2026-12-11T01:56:26Z
-commit: null
+commit: d90772d
 tags: [oracle, performance, concurrency, atomics, debug-stats]
 sources:
   - id: debug-stats-hdr
@@ -39,6 +39,7 @@ sources:
   - id: streaming-tests
     resource: repo:test/integration_tests/oracle/streaming.test
     title: "Streaming fetch and write array-bound instrumentation assertions"
+completed_at: 2026-12-11T16:21:04Z
 ---
 
 # Convert numeric oracle_debug_stats counters to lock-free std::atomic<idx_t>
@@ -119,3 +120,4 @@ make test-unit
 ## Notes & Discoveries
 
 - `OracleDebugStatsSnapshot` is referenced solely inside `oracle_debug_stats.hpp` and `oracle_debug_stats.cpp`, so making its numeric members `std::atomic<idx_t>` requires zero edits to any caller TU.
+- Sandbox verification notes: `make release` ran with `CCACHE_DISABLE=1` (read-only `~/.cache/ccache`), `make lint`'s `format-check` could not pip-install `black==24.*` offline so formatting and static analysis were verified directly via `clang-format --dry-run --Werror src/include/oracle_debug_stats.hpp src/oracle_debug_stats.cpp` and `clang-tidy` on `src/oracle_debug_stats.cpp` (whole-tree `make tidy-check` saw a concurrent edit in `src/storage/oracle_catalog.cpp`), and `test/integration_tests/oracle/streaming.test` remains deferred to the live Oracle chapter checkpoint.

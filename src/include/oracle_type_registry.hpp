@@ -62,6 +62,7 @@ struct OracleTypeDecision {
 	bool supported = true;
 	bool needs_server_conversion = false;
 	bool pushdown_eligible = false;
+	ub2 oci_type = SQLT_CHR;
 	ub2 write_bind_type = SQLT_CHR;
 	ub1 charset_form = SQLCS_IMPLICIT;
 
@@ -80,6 +81,8 @@ struct OracleColumnMetadata {
 	idx_t data_length = 0;
 	idx_t char_length = 0;
 	ub1 charset_form = SQLCS_IMPLICIT;
+	ub2 oci_type = SQLT_CHR;
+	bool nullable = true;
 	OracleTypeDecision decision;
 
 	OracleColumnMetadata() = default;
@@ -100,6 +103,7 @@ class OracleTypeRegistry {
 public:
 	static OracleTypeDecision ResolveMetadata(const OracleTypeMetadata &metadata, const OracleSettings &settings);
 	static OracleTypeDecision ResolveOciDescribe(const OracleTypeMetadata &metadata, const OracleSettings &settings);
+	static OracleTypeDecision ResolveWrite(OracleTypeDecision decision, const LogicalType &duckdb_type);
 	static OracleTypeDecision ResolveWrite(const OracleTypeMetadata &metadata, const LogicalType &duckdb_type,
 	                                       const OracleSettings &settings);
 	static void ValidateSupported(const OracleTypeDecision &decision, const OracleTypeMetadata &metadata);

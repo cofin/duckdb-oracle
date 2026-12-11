@@ -47,31 +47,90 @@ public:
 			return;
 		}
 		vector<reference<CatalogEntry>> entries;
-		{
+		for (int attempt = 0; attempt < 2; attempt++) {
+			uint64_t snapshot_gen = 0;
+			case_insensitive_set_t known_names;
+			{
+				lock_guard<std::mutex> guard(table_lock);
+				SyncCacheGenerationLocked();
+				if (tables_enumerated) {
+					entries.reserve(tables.size());
+					for (auto &entry : tables) {
+						entries.push_back(*entry.second);
+					}
+					break;
+				}
+				snapshot_gen = cached_generation;
+				for (const auto &entry : tables) {
+					known_names.insert(entry.first);
+				}
+				for (const auto &name : unresolvable_entries) {
+					known_names.insert(name);
+				}
+			}
+
+			auto object_names = state->ListObjects(oracle_schema, state->settings.metadata_object_types);
+			vector<string> missing_names;
+			missing_names.reserve(object_names.size());
+			for (auto &obj_name : object_names) {
+				if (known_names.find(obj_name) == known_names.end()) {
+					missing_names.push_back(obj_name);
+				}
+			}
+
+			case_insensitive_map_t<unique_ptr<OracleTableEntry>> loaded_entries;
+			case_insensitive_set_t local_unresolvable;
+			if (!missing_names.empty()) {
+				try {
+					auto bulk_entries = OracleTableEntry::CreateBulk(catalog, *this, oracle_schema, missing_names,
+					                                                 state, local_unresolvable);
+					for (auto &entry : bulk_entries) {
+						if (entry) {
+							loaded_entries[entry->name.GetIdentifierName()] = std::move(entry);
+						}
+					}
+				} catch (const Exception &) {
+				}
+			}
+			for (auto &obj_name : missing_names) {
+				if (loaded_entries.find(obj_name) != loaded_entries.end() ||
+				    local_unresolvable.find(obj_name) != local_unresolvable.end()) {
+					continue;
+				}
+				try {
+					auto loaded = LoadSingleTableEntry(obj_name);
+					if (loaded) {
+						loaded_entries[loaded->name.GetIdentifierName()] = std::move(loaded);
+					} else {
+						local_unresolvable.insert(obj_name);
+					}
+				} catch (const Exception &) {
+					local_unresolvable.insert(obj_name);
+				}
+			}
+
 			lock_guard<std::mutex> guard(table_lock);
 			SyncCacheGenerationLocked();
-			if (!tables_enumerated) {
-				auto object_names = state->ListObjects(oracle_schema, state->settings.metadata_object_types);
-				for (auto &obj_name : object_names) {
-					if (tables.find(obj_name) != tables.end() ||
-					    unresolvable_entries.find(obj_name) != unresolvable_entries.end()) {
-						continue;
+			if (cached_generation != snapshot_gen && attempt == 0) {
+				continue;
+			}
+			if (cached_generation == snapshot_gen) {
+				for (auto &entry : loaded_entries) {
+					if (tables.find(entry.first) == tables.end()) {
+						tables[entry.first] = std::move(entry.second);
 					}
-					try {
-						auto loaded = LoadTableEntryLocked(obj_name);
-						if (!loaded) {
-							unresolvable_entries.insert(obj_name);
-						}
-					} catch (const Exception &) {
-						unresolvable_entries.insert(obj_name);
-					}
+				}
+				for (const auto &name : local_unresolvable) {
+					unresolvable_entries.insert(name);
 				}
 				tables_enumerated = true;
 			}
+			entries.clear();
 			entries.reserve(tables.size());
 			for (auto &entry : tables) {
 				entries.push_back(*entry.second);
 			}
+			break;
 		}
 		sort(entries.begin(), entries.end(), [](const reference<CatalogEntry> &a, const reference<CatalogEntry> &b) {
 			return a.get().name < b.get().name;
@@ -87,9 +146,38 @@ public:
 		if (lookup_info.GetCatalogType() != CatalogType::TABLE_ENTRY) {
 			return nullptr;
 		}
+		const auto &entry_name = lookup_info.GetEntryName();
+		uint64_t snapshot_gen = 0;
+		{
+			lock_guard<std::mutex> guard(table_lock);
+			SyncCacheGenerationLocked();
+			auto existing = tables.find(entry_name);
+			if (existing != tables.end()) {
+				return existing->second.get();
+			}
+			snapshot_gen = cached_generation;
+		}
+
+		auto created = LoadSingleTableEntry(entry_name);
+		if (!created) {
+			return nullptr;
+		}
+
 		lock_guard<std::mutex> guard(table_lock);
 		SyncCacheGenerationLocked();
-		return LoadTableEntryLocked(lookup_info.GetEntryName());
+		if (cached_generation == snapshot_gen) {
+			auto key = created->name.GetIdentifierName();
+			auto existing = tables.find(key);
+			if (existing != tables.end()) {
+				return existing->second.get();
+			}
+			auto *ptr = created.get();
+			tables[std::move(key)] = std::move(created);
+			return ptr;
+		}
+		auto *ptr = created.get();
+		retired_tables.push_back(std::move(created));
+		return ptr;
 	}
 
 	SimilarCatalogEntry GetSimilarEntry(CatalogTransaction transaction, const EntryLookupInfo &lookup_info) override {
@@ -221,36 +309,19 @@ private:
 		}
 	}
 
-	optional_ptr<CatalogEntry> LoadTableEntryLocked(const string &entry_name) {
-		auto existing = tables.find(entry_name);
-		if (existing != tables.end()) {
-			return existing->second.get();
-		}
-
-		unique_ptr<OracleTableEntry> created;
+	unique_ptr<OracleTableEntry> LoadSingleTableEntry(const string &entry_name) {
 		string real_owner;
 		string real_name;
 		if (state->GetObjectName(oracle_schema, entry_name, "'TABLE','VIEW','MATERIALIZED VIEW'", real_owner,
 		                         real_name)) {
-			auto existing_real = tables.find(real_name);
-			if (existing_real != tables.end()) {
-				return existing_real->second.get();
-			}
-			created = OracleTableEntry::Create(catalog, *this, real_owner, real_name, state, real_name);
-		} else {
-			bool found = false;
-			auto resolved = state->ResolveSynonym(oracle_schema, entry_name, found);
-			if (found) {
-				created = OracleTableEntry::Create(catalog, *this, resolved.first, resolved.second, state, entry_name);
-			}
+			return OracleTableEntry::Create(catalog, *this, real_owner, real_name, state, real_name);
 		}
-
-		if (!created) {
-			return nullptr;
+		bool found = false;
+		auto resolved = state->ResolveSynonym(oracle_schema, entry_name, found);
+		if (found) {
+			return OracleTableEntry::Create(catalog, *this, resolved.first, resolved.second, state, entry_name);
 		}
-		auto *ptr = created.get();
-		tables[created->name.GetIdentifierName()] = std::move(created);
-		return ptr;
+		return nullptr;
 	}
 
 	mutable std::mutex table_lock;
@@ -282,9 +353,7 @@ optional_idx OracleCatalog::GetCatalogVersion(ClientContext &context) {
 
 void OracleCatalog::Initialize(bool load_builtin) {
 	(void)load_builtin;
-	state->Connect();
-	state->DetectCurrentSchema();
-	state->DetectOracleVersion();
+	state->InitializeMetadata();
 }
 
 optional<Identifier> OracleCatalog::GetDefaultSchema() const {
@@ -309,12 +378,47 @@ void OracleCatalog::SyncCacheGenerationLocked() {
 	}
 }
 
-optional_ptr<SchemaCatalogEntry> OracleCatalog::GetOrCreateSchemaLocked(const string &entry_name, bool verify_exists) {
-	auto existing = schemas.find(entry_name);
-	if (existing != schemas.end()) {
-		return existing->second.get();
+optional_ptr<SchemaCatalogEntry> OracleCatalog::InsertOrGetSchemaLocked(const string &key_name,
+                                                                        const string &oracle_schema_name,
+                                                                        uint64_t expected_gen) {
+	SyncCacheGenerationLocked();
+	if (cached_generation == expected_gen) {
+		auto existing = schemas.find(key_name);
+		if (existing != schemas.end()) {
+			return existing->second.get();
+		}
+	}
+	CreateSchemaInfo info;
+	info.SetSchema(Identifier(key_name));
+	info.internal = false;
+	info.on_conflict = OnCreateConflict::IGNORE_ON_CONFLICT;
+	auto schema_entry = make_uniq<OracleSchemaEntry>(*this, info, state, oracle_schema_name);
+	auto *ptr = schema_entry.get();
+	if (cached_generation == expected_gen) {
+		schemas[key_name] = std::move(schema_entry);
+	} else {
+		retired_schemas.push_back(std::move(schema_entry));
+	}
+	return ptr;
+}
+
+optional_ptr<SchemaCatalogEntry> OracleCatalog::LookupSchema(CatalogTransaction transaction,
+                                                             const EntryLookupInfo &schema_lookup,
+                                                             OnEntryNotFound if_not_found) {
+	(void)transaction;
+	const auto &entry_name = schema_lookup.GetEntryName();
+	uint64_t snapshot_gen = 0;
+	{
+		lock_guard<std::mutex> guard(schema_lock);
+		SyncCacheGenerationLocked();
+		auto existing = schemas.find(entry_name);
+		if (existing != schemas.end()) {
+			return existing->second.get();
+		}
+		snapshot_gen = cached_generation;
 	}
 
+	optional_ptr<SchemaCatalogEntry> result;
 	if ((StringUtil::CIEquals(entry_name, DEFAULT_SCHEMA) || StringUtil::CIEquals(entry_name, "main")) &&
 	    state->settings.use_current_schema) {
 		string current = state->GetCurrentSchema();
@@ -323,50 +427,19 @@ optional_ptr<SchemaCatalogEntry> OracleCatalog::GetOrCreateSchemaLocked(const st
 			current = state->GetCurrentSchema();
 		}
 		if (!current.empty()) {
-			CreateSchemaInfo info;
-			info.SetSchema(Identifier(DEFAULT_SCHEMA));
-			info.internal = false;
-			info.on_conflict = OnCreateConflict::IGNORE_ON_CONFLICT;
-			auto schema_entry = make_uniq<OracleSchemaEntry>(*this, info, state, current);
-			auto *ptr = schema_entry.get();
-			schemas[DEFAULT_SCHEMA] = std::move(schema_entry);
-			return ptr;
+			lock_guard<std::mutex> guard(schema_lock);
+			result = InsertOrGetSchemaLocked(DEFAULT_SCHEMA, current, snapshot_gen);
 		}
 	}
 
-	string schema_name = entry_name;
-	if (verify_exists) {
+	if (!result) {
 		string real_name = state->GetRealSchemaName(entry_name);
-		if (real_name.empty()) {
-			return nullptr;
-		}
-		schema_name = std::move(real_name);
-		auto existing_real = schemas.find(schema_name);
-		if (existing_real != schemas.end()) {
-			return existing_real->second.get();
+		if (!real_name.empty()) {
+			lock_guard<std::mutex> guard(schema_lock);
+			result = InsertOrGetSchemaLocked(real_name, real_name, snapshot_gen);
 		}
 	}
 
-	CreateSchemaInfo info;
-	info.SetSchema(Identifier(schema_name));
-	info.internal = false;
-	info.on_conflict = OnCreateConflict::IGNORE_ON_CONFLICT;
-	auto schema_entry = make_uniq<OracleSchemaEntry>(*this, info, state, schema_name);
-	auto *ptr = schema_entry.get();
-	schemas[schema_name] = std::move(schema_entry);
-	return ptr;
-}
-
-optional_ptr<SchemaCatalogEntry> OracleCatalog::LookupSchema(CatalogTransaction transaction,
-                                                             const EntryLookupInfo &schema_lookup,
-                                                             OnEntryNotFound if_not_found) {
-	(void)transaction;
-	optional_ptr<SchemaCatalogEntry> result;
-	{
-		lock_guard<std::mutex> guard(schema_lock);
-		SyncCacheGenerationLocked();
-		result = GetOrCreateSchemaLocked(schema_lookup.GetEntryName(), true);
-	}
 	if (!result && if_not_found == OnEntryNotFound::THROW_EXCEPTION) {
 		throw CatalogException::MissingEntry(schema_lookup, "");
 	}
@@ -376,20 +449,53 @@ optional_ptr<SchemaCatalogEntry> OracleCatalog::LookupSchema(CatalogTransaction 
 void OracleCatalog::ScanSchemas(ClientContext &context, std::function<void(SchemaCatalogEntry &)> callback) {
 	(void)context;
 	vector<reference<SchemaCatalogEntry>> result;
-	{
+	for (int attempt = 0; attempt < 2; attempt++) {
+		uint64_t snapshot_gen = 0;
+		{
+			lock_guard<std::mutex> guard(schema_lock);
+			SyncCacheGenerationLocked();
+			if (schemas_enumerated) {
+				result.reserve(schemas.size());
+				for (auto &entry : schemas) {
+					result.push_back(*entry.second);
+				}
+				break;
+			}
+			snapshot_gen = cached_generation;
+		}
+
+		auto schema_names = state->ListSchemas();
+		string current_for_default;
+		if (state->settings.use_current_schema) {
+			current_for_default = state->GetCurrentSchema();
+			if (current_for_default.empty()) {
+				state->DetectCurrentSchema();
+				current_for_default = state->GetCurrentSchema();
+			}
+		}
+
 		lock_guard<std::mutex> guard(schema_lock);
 		SyncCacheGenerationLocked();
-		if (!schemas_enumerated) {
-			auto schema_names = state->ListSchemas();
+		if (cached_generation != snapshot_gen && attempt == 0) {
+			continue;
+		}
+		if (cached_generation == snapshot_gen) {
 			for (auto &schema_name : schema_names) {
-				GetOrCreateSchemaLocked(schema_name, false);
+				if ((StringUtil::CIEquals(schema_name, DEFAULT_SCHEMA) || StringUtil::CIEquals(schema_name, "main")) &&
+				    state->settings.use_current_schema && !current_for_default.empty()) {
+					InsertOrGetSchemaLocked(DEFAULT_SCHEMA, current_for_default, snapshot_gen);
+				} else {
+					InsertOrGetSchemaLocked(schema_name, schema_name, snapshot_gen);
+				}
 			}
 			schemas_enumerated = true;
 		}
+		result.clear();
 		result.reserve(schemas.size());
 		for (auto &entry : schemas) {
 			result.push_back(*entry.second);
 		}
+		break;
 	}
 	sort(result.begin(), result.end(),
 	     [](const reference<SchemaCatalogEntry> &a, const reference<SchemaCatalogEntry> &b) {
@@ -472,7 +578,8 @@ PhysicalOperator &OracleCatalog::PlanInsert(ClientContext &context, PhysicalPlan
 	auto resolved = ResolveOracleConnection(context, state->connection_string, state.get());
 	auto &insert = planner.Make<PhysicalOracleInsert>(
 	    op.types, std::move(insert_schema_name), std::move(insert_table_name), resolved.connection_string,
-	    resolved.wallet_path, resolved.settings, std::move(col_names), std::move(col_types), op.estimated_cardinality);
+	    resolved.wallet_path, resolved.settings, std::move(col_names), std::move(col_types), op.estimated_cardinality,
+	    oracle_table.GetColumnMetadata());
 	if (plan) {
 		insert.children.push_back(*plan);
 	}
