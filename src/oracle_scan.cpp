@@ -605,7 +605,7 @@ void OracleScanStreamState::BindSlotDefines(idx_t slot_idx) {
 	const idx_t col_count = define_plans.size();
 	for (idx_t i = 0; i < col_count; i++) {
 		const auto &plan = define_plans[i];
-		dvoid *valuep = plan.datetime_dtype != 0 ? static_cast<dvoid *>(slot.datetime_arrays[i].Data())
+		dvoid *valuep = plan.datetime_dtype != 0 ? reinterpret_cast<dvoid *>(slot.datetime_arrays[i].Data())
 		                                         : static_cast<dvoid *>(slot.buffers[i].data());
 		CheckOCIError(OCIDefineByPos(stmt.get(), &defines[i], err, static_cast<ub4>(i + 1), valuep,
 		                             static_cast<sb4>(plan.element_size), plan.define_type, slot.indicators[i].data(),

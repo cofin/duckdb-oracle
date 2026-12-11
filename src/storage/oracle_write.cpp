@@ -1349,7 +1349,7 @@ void OracleWriteGlobalState::BindBufferSetIfNeeded(idx_t buf_idx) {
 		if (plan.kind == OracleWriteColumnKind::DATE_BINARY) {
 			value_ptr = static_cast<void *>(col_buf.date_values.data());
 		} else if (plan.kind == OracleWriteColumnKind::DATETIME_BINARY) {
-			value_ptr = static_cast<void *>(col_buf.datetime_values.Data());
+			value_ptr = reinterpret_cast<void *>(col_buf.datetime_values.Data());
 		} else {
 			value_ptr = static_cast<void *>(col_buf.char_buffer.data());
 		}
