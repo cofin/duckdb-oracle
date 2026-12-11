@@ -1,4 +1,4 @@
-# DuckDB Extension Review Checklist (`DDB-01`..`DDB-08`)
+# DuckDB Extension Review Checklist (`DDB-01`..`DDB-10`)
 
 | Rule ID | Severity | Check |
 | :--- | :--- | :--- |
@@ -8,5 +8,7 @@
 | `DDB-04` | `P1` | **Filter Column Pruning (`filter_prune`)**: `OracleInitGlobal` must map `input.projection_ids` into `input.column_ids` via `BuildOutputColumnMapping` so filter-only columns are omitted from the Oracle `SELECT` list and `OCIDefineByPos` buffers. |
 | `DDB-05` | `P1` | **`UnifiedVectorFormat` in Physical Sinks**: `OracleWriteGlobalState::Sink` must normalize input vectors with `col_vec.ToUnifiedFormat(vdata)` rather than assuming `FLAT_VECTOR`. |
 | `DDB-06` | `P1` | **Offline Unit Test Portability**: `test/unit_tests/*.test` must pass on clean runners without Oracle Instant Client installed; tests reaching a connection attempt must match both missing Instant Client and connection error messages via `<REGEX>:`. |
-| `DDB-07` | `P1` | **Community Extension Descriptor Integrity**: `description.yml` and `scripts/bump_duckdb_version.sh` must keep exact 40-char commit SHAs for `repo.ref` / `repo.variegata` and never overwrite `variegata:` with `vcpkg_commit`. |
+| `DDB-07` | `P1` | **Community Extension Descriptor Integrity**: `description.yml`, `.github/workflows/main-distribution-pipeline.yml`, and `scripts/bump_duckdb_version.sh` must keep aligned `exclude_archs` and exact 40-char commit SHAs for `repo.ref` / `repo.variegata`, never overwriting `variegata:` with `vcpkg_commit`. |
 | `DDB-08` | `P2` | **Canonical Test File Placement**: New tests must be added to existing canonical `test/unit_tests/` or `test/integration_tests/` files rather than standalone `test_*remediation*.test` or `test_*audit*.test` files. |
+| `DDB-09` | `P1` | **Bind Equality, Catalog Persistence & Version Fallback**: `OracleBindData::Equals` must compare all semantic fields (`settings`, `direct_from_sql`, `pushdown_clauses`, etc.); `ClearCaches()` must preserve `ATTACH`-pinned `configured_current_schema`; and `DetectOracleVersionInternal()` must isolate `V$INSTANCE` so `PRODUCT_COMPONENT_VERSION` runs on `ORA-00942` without caching transient failures. |
+| `DDB-10` | `P1` | **`NVARCHAR2` Pushdown, Non-Finite `SQLT_ODT` Guard & Cached Scan Binding**: `ConstantToSQL` must preserve Unicode fidelity for `NVARCHAR2` predicates (`N'...'` with `OCI_NCHAR_LITERAL_REPLACE_ON`), `BindColumn`'s `SQLT_ODT` fallback must guard `IsFinite()`, and cached `OracleTableEntry::GetScanFunction()` scans must hydrate metadata directly without an extra `OCI_DESCRIBE_ONLY` round-trip. |

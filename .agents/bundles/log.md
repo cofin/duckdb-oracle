@@ -2,6 +2,7 @@
 
 ## 2026-12-11
 
+- `plan` - Planned `encoding-reliability-and-cleanup` (3 chapters, 23 tasks covering Issue #50 UTF-8/`AL32UTF8`/`SQLCS_NCHAR`, binary integrity, statement caching, pool/catalog reliability, performance, tests, CI/docs/OKF sync) and `release-and-community-extensions-submission` (post-merge PR #52, `v0.3.4`/`v0.2.5`, and `duckdb/community-extensions` PR), and added the `cpp-code` skill and `cpp-code-reviewer` agent alongside updated Oracle OCI and DuckDB extension review checklists.
 - `migrate` - Upgraded `.agents/` bundle from OKF `v0.2` to `v0.3` (`okf_version: "0.3"`, `repo:` source URIs, `x-domain`/`x-scope` extension keys, inline `[^id]` citations without body definitions, `slow_check_targets: ["integration"]`), updated `AGENTS.md`, added `test/AGENTS.md`, aligned paired reviewer/specialist subagents (`preloadSkills` + `tools`), removed promoted research note `.agents/bundles/research/number-and-type-fidelity_20261115.md`, and synchronized docs to DuckDB `v2.0.1` (`8d78114e90`) / extension `v0.3.3` (`91fca40`).
 - `archive` - Archived `unconstrained-number` (Exact round-trip for Oracle NUMBER and related type fidelity) — 4 task(s) closed; removed from `specs/`.
 

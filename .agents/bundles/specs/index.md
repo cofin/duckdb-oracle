@@ -1,1 +1,5 @@
 # Specifications
+
+- [Character Encoding, Reliability, Performance & Cleanup](encoding-reliability-and-cleanup/spec.md) (`planned`)
+- [Multi-Track Release Coordination & DuckDB Community Extensions Submission](release-and-community-extensions-submission/spec.md) (`planned`)
+- [Maximum Non-Breaking Performance Optimization (2x-10x+)](max-performance-tuning/spec.md) (`planned`)
