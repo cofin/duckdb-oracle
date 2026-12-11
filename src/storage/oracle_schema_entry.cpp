@@ -52,7 +52,27 @@ public:
 			SyncCacheGenerationLocked();
 			if (!tables_enumerated) {
 				auto object_names = state->ListObjects(oracle_schema, state->settings.metadata_object_types);
+				vector<string> missing_names;
+				missing_names.reserve(object_names.size());
 				for (auto &obj_name : object_names) {
+					if (tables.find(obj_name) == tables.end() &&
+					    unresolvable_entries.find(obj_name) == unresolvable_entries.end()) {
+						missing_names.push_back(obj_name);
+					}
+				}
+				if (!missing_names.empty()) {
+					try {
+						auto bulk_entries = OracleTableEntry::CreateBulk(catalog, *this, oracle_schema, missing_names,
+						                                                 state, unresolvable_entries);
+						for (auto &entry : bulk_entries) {
+							if (entry) {
+								tables[entry->name.GetIdentifierName()] = std::move(entry);
+							}
+						}
+					} catch (const Exception &) {
+					}
+				}
+				for (auto &obj_name : missing_names) {
 					if (tables.find(obj_name) != tables.end() ||
 					    unresolvable_entries.find(obj_name) != unresolvable_entries.end()) {
 						continue;
@@ -282,9 +302,7 @@ optional_idx OracleCatalog::GetCatalogVersion(ClientContext &context) {
 
 void OracleCatalog::Initialize(bool load_builtin) {
 	(void)load_builtin;
-	state->Connect();
-	state->DetectCurrentSchema();
-	state->DetectOracleVersion();
+	state->InitializeMetadata();
 }
 
 optional<Identifier> OracleCatalog::GetDefaultSchema() const {
@@ -472,7 +490,8 @@ PhysicalOperator &OracleCatalog::PlanInsert(ClientContext &context, PhysicalPlan
 	auto resolved = ResolveOracleConnection(context, state->connection_string, state.get());
 	auto &insert = planner.Make<PhysicalOracleInsert>(
 	    op.types, std::move(insert_schema_name), std::move(insert_table_name), resolved.connection_string,
-	    resolved.wallet_path, resolved.settings, std::move(col_names), std::move(col_types), op.estimated_cardinality);
+	    resolved.wallet_path, resolved.settings, std::move(col_names), std::move(col_types), op.estimated_cardinality,
+	    oracle_table.GetColumnMetadata());
 	if (plan) {
 		insert.children.push_back(*plan);
 	}

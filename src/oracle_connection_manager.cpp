@@ -99,6 +99,17 @@ bool IsOracleContextHealthy(OracleContext &ctx, bool ping_server) {
 	return true;
 }
 
+bool HasSessionTransactionInProgress(OracleContext &ctx) noexcept {
+	if (!ctx.authp || !ctx.errhp) {
+		return true;
+	}
+	ub4 tx_in_progress = 1;
+	ub4 val_len = sizeof(tx_in_progress);
+	auto status = OCIAttrGet(ctx.authp, OCI_HTYPE_SESSION, &tx_in_progress, &val_len, OCI_ATTR_TRANSACTION_IN_PROGRESS,
+	                         ctx.errhp);
+	return status != OCI_SUCCESS || tx_in_progress != 0;
+}
+
 void ParseOracleConnectionString(const std::string &connection_string, std::string &user, std::string &password,
                                  std::string &db) {
 	auto slash_pos = connection_string.find('/');
@@ -164,7 +175,10 @@ OracleConnectionHandle::OracleConnectionHandle(std::shared_ptr<OracleConnectionP
 OracleConnectionHandle::~OracleConnectionHandle() {
 	if (pool && ctx) {
 		if (!unusable && !pool->stale.load(std::memory_order_acquire) && ctx->svchp && ctx->errhp) {
-			(void)OCITransRollback(ctx->svchp, ctx->errhp, OCI_DEFAULT);
+			if (transaction_dirty || HasSessionTransactionInProgress(*ctx)) {
+				(void)OCITransRollback(ctx->svchp, ctx->errhp, OCI_DEFAULT);
+			}
+			transaction_dirty = false;
 			if (!IsOracleContextHealthy(*ctx, false)) {
 				unusable = true;
 			}

@@ -24,6 +24,8 @@ struct OCIFunctionTable {
 	decltype(&::duckdb::OCIHandleAlloc) pOCIHandleAlloc = nullptr;
 	decltype(&::duckdb::OCIHandleFree) pOCIHandleFree = nullptr;
 	decltype(&::duckdb::OCIDescriptorFree) pOCIDescriptorFree = nullptr;
+	decltype(&::duckdb::OCIArrayDescriptorAlloc) pOCIArrayDescriptorAlloc = nullptr;
+	decltype(&::duckdb::OCIArrayDescriptorFree) pOCIArrayDescriptorFree = nullptr;
 	decltype(&::duckdb::OCIAttrSet) pOCIAttrSet = nullptr;
 	decltype(&::duckdb::OCIAttrGet) pOCIAttrGet = nullptr;
 	decltype(&::duckdb::OCIServerAttach) pOCIServerAttach = nullptr;
@@ -43,6 +45,10 @@ struct OCIFunctionTable {
 	decltype(&::duckdb::OCITransCommit) pOCITransCommit = nullptr;
 	decltype(&::duckdb::OCITransRollback) pOCITransRollback = nullptr;
 	decltype(&::duckdb::OCIErrorGet) pOCIErrorGet = nullptr;
+	decltype(&::duckdb::OCIDateTimeGetDate) pOCIDateTimeGetDate = nullptr;
+	decltype(&::duckdb::OCIDateTimeGetTime) pOCIDateTimeGetTime = nullptr;
+	decltype(&::duckdb::OCIDateTimeGetTimeZoneOffset) pOCIDateTimeGetTimeZoneOffset = nullptr;
+	decltype(&::duckdb::OCIDateTimeConstruct) pOCIDateTimeConstruct = nullptr;
 };
 
 static OCIFunctionTable g_oci;
@@ -170,6 +176,10 @@ void EnsureOCILoaded() {
 	resolved.pOCIHandleAlloc = ResolveOCISymbol<decltype(resolved.pOCIHandleAlloc)>(handle, "OCIHandleAlloc");
 	resolved.pOCIHandleFree = ResolveOCISymbol<decltype(resolved.pOCIHandleFree)>(handle, "OCIHandleFree");
 	resolved.pOCIDescriptorFree = ResolveOCISymbol<decltype(resolved.pOCIDescriptorFree)>(handle, "OCIDescriptorFree");
+	resolved.pOCIArrayDescriptorAlloc =
+	    ResolveOCISymbol<decltype(resolved.pOCIArrayDescriptorAlloc)>(handle, "OCIArrayDescriptorAlloc");
+	resolved.pOCIArrayDescriptorFree =
+	    ResolveOCISymbol<decltype(resolved.pOCIArrayDescriptorFree)>(handle, "OCIArrayDescriptorFree");
 	resolved.pOCIAttrSet = ResolveOCISymbol<decltype(resolved.pOCIAttrSet)>(handle, "OCIAttrSet");
 	resolved.pOCIAttrGet = ResolveOCISymbol<decltype(resolved.pOCIAttrGet)>(handle, "OCIAttrGet");
 	resolved.pOCIServerAttach = ResolveOCISymbol<decltype(resolved.pOCIServerAttach)>(handle, "OCIServerAttach");
@@ -191,6 +201,14 @@ void EnsureOCILoaded() {
 	resolved.pOCITransCommit = ResolveOCISymbol<decltype(resolved.pOCITransCommit)>(handle, "OCITransCommit");
 	resolved.pOCITransRollback = ResolveOCISymbol<decltype(resolved.pOCITransRollback)>(handle, "OCITransRollback");
 	resolved.pOCIErrorGet = ResolveOCISymbol<decltype(resolved.pOCIErrorGet)>(handle, "OCIErrorGet");
+	resolved.pOCIDateTimeGetDate =
+	    ResolveOCISymbol<decltype(resolved.pOCIDateTimeGetDate)>(handle, "OCIDateTimeGetDate");
+	resolved.pOCIDateTimeGetTime =
+	    ResolveOCISymbol<decltype(resolved.pOCIDateTimeGetTime)>(handle, "OCIDateTimeGetTime");
+	resolved.pOCIDateTimeGetTimeZoneOffset =
+	    ResolveOCISymbol<decltype(resolved.pOCIDateTimeGetTimeZoneOffset)>(handle, "OCIDateTimeGetTimeZoneOffset");
+	resolved.pOCIDateTimeConstruct =
+	    ResolveOCISymbol<decltype(resolved.pOCIDateTimeConstruct)>(handle, "OCIDateTimeConstruct");
 
 	g_oci = resolved;
 	g_oci_handle = handle;
@@ -223,6 +241,19 @@ sword OCIDescriptorFree(dvoid *descp, const ub4 type) {
 		return OCI_SUCCESS;
 	}
 	return g_oci.pOCIDescriptorFree(descp, type);
+}
+
+sword OCIArrayDescriptorAlloc(const dvoid *parenth, dvoid **descpp, const ub4 type, ub4 array_size,
+                              const size_t xtramem_sz, dvoid **usrmempp) {
+	EnsureOCILoaded();
+	return g_oci.pOCIArrayDescriptorAlloc(parenth, descpp, type, array_size, xtramem_sz, usrmempp);
+}
+
+sword OCIArrayDescriptorFree(dvoid **descp, const ub4 type) {
+	if (!IsOCILoaded()) {
+		return OCI_SUCCESS;
+	}
+	return g_oci.pOCIArrayDescriptorFree(descp, type);
 }
 
 sword OCIAttrSet(dvoid *trgthndlp, ub4 trghndltyp, dvoid *attributep, ub4 size, ub4 attrtype, OCIError *errhp) {
@@ -331,6 +362,29 @@ sword OCITransRollback(OCISvcCtx *svchp, OCIError *errhp, ub4 flags) {
 sword OCIErrorGet(dvoid *hndlp, ub4 recordno, OraText *sqlstate, sb4 *errcodep, OraText *bufp, ub4 bufsiz, ub4 type) {
 	EnsureOCILoaded();
 	return g_oci.pOCIErrorGet(hndlp, recordno, sqlstate, errcodep, bufp, bufsiz, type);
+}
+
+sword OCIDateTimeGetDate(dvoid *hndl, OCIError *err, const OCIDateTime *datetime, sb2 *year, ub1 *month, ub1 *day) {
+	EnsureOCILoaded();
+	return g_oci.pOCIDateTimeGetDate(hndl, err, datetime, year, month, day);
+}
+
+sword OCIDateTimeGetTime(dvoid *hndl, OCIError *err, const OCIDateTime *datetime, ub1 *hour, ub1 *min, ub1 *sec,
+                         ub4 *fsec) {
+	EnsureOCILoaded();
+	return g_oci.pOCIDateTimeGetTime(hndl, err, datetime, hour, min, sec, fsec);
+}
+
+sword OCIDateTimeGetTimeZoneOffset(dvoid *hndl, OCIError *err, const OCIDateTime *datetime, sb1 *hour, sb1 *min) {
+	EnsureOCILoaded();
+	return g_oci.pOCIDateTimeGetTimeZoneOffset(hndl, err, datetime, hour, min);
+}
+
+sword OCIDateTimeConstruct(dvoid *hndl, OCIError *err, OCIDateTime *datetime, sb2 year, ub1 month, ub1 day, ub1 hour,
+                           ub1 min, ub1 sec, ub4 fsec, const OraText *timezone, size_t timezone_length) {
+	EnsureOCILoaded();
+	return g_oci.pOCIDateTimeConstruct(hndl, err, datetime, year, month, day, hour, min, sec, fsec, timezone,
+	                                   timezone_length);
 }
 
 } // namespace duckdb

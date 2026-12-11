@@ -1,8 +1,10 @@
 #include "oracle_table_function.hpp"
 #include "oracle_catalog_state.hpp"
+#include "oracle_connection.hpp"
 #include "oracle_connection_manager.hpp"
 #include "oracle_connection_resolver.hpp"
 #include "oracle_debug_stats.hpp"
+#include "oracle_pushdown.hpp"
 #include "oracle_type_conversion.hpp"
 #include "oracle_type_registry.hpp"
 #include "oracle_utils.hpp"
@@ -10,8 +12,17 @@
 #include "duckdb/common/limits.hpp"
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/common/types/timestamp.hpp"
+#include "duckdb/execution/execution_context.hpp"
+#include "duckdb/execution/expression_executor.hpp"
+#include "duckdb/execution/operator/scan/physical_table_scan.hpp"
 #include "duckdb/parser/keyword_helper.hpp"
+#include "duckdb/planner/expression/bound_conjunction_expression.hpp"
+#include "duckdb/planner/expression/bound_reference_expression.hpp"
+#include "duckdb/planner/expression_iterator.hpp"
+#include "duckdb/planner/filter/expression_filter.hpp"
+#include <algorithm>
 #include <cstdio>
+#include <exception>
 
 namespace duckdb {
 
@@ -91,19 +102,127 @@ vector<idx_t> BuildOutputColumnMapping(const vector<idx_t> &column_ids, const ve
 	return mapping;
 }
 
-void ApplyScanStatementAttributes(OCIStmt *stmt, OCIError *errhp, const OracleSettings &settings) {
+vector<string> ResolveColumnSelectExprs(const OracleBindData &bind) {
+	vector<string> col_select_exprs = bind.converted_select_exprs;
+	if (col_select_exprs.size() != bind.original_names.size()) {
+		auto split_exprs = SplitTopLevelSelectExpressions(bind.direct_select_list_sql);
+		if (split_exprs.size() == bind.original_names.size()) {
+			col_select_exprs = std::move(split_exprs);
+		} else {
+			col_select_exprs.clear();
+			col_select_exprs.reserve(bind.original_names.size());
+			for (const auto &name : bind.original_names) {
+				col_select_exprs.push_back(KeywordHelper::WriteQuotedAndEscaped(name, '"'));
+			}
+		}
+	}
+	return col_select_exprs;
+}
+
+void ApplyScanStatementAttributes(OCIStmt *stmt, OCIError *errhp, const OracleSettings &settings,
+                                  optional_idx pushed_limit = optional_idx()) {
 	ub4 call_timeout_ms = static_cast<ub4>(OracleEffectiveCallTimeoutMs(settings));
 	CheckOCIOptionalAttributeORA24315(
 	    OCIAttrSet(stmt, OCI_HTYPE_STMT, &call_timeout_ms, 0, OCI_ATTR_CALL_TIMEOUT, errhp), errhp,
 	    "Failed to set OCI statement call timeout");
 
-	ub4 prefetch_rows = static_cast<ub4>(OracleEffectivePrefetchRows(settings));
+	idx_t effective_prefetch = OracleEffectivePrefetchRows(settings);
+	if (pushed_limit.IsValid()) {
+		const idx_t limit_rows = pushed_limit.GetIndex();
+		const idx_t limit_plus_one = (limit_rows < NumericLimits<idx_t>::Maximum()) ? (limit_rows + 1) : limit_rows;
+		effective_prefetch = MaxValue<idx_t>(1, MinValue<idx_t>(effective_prefetch, limit_plus_one));
+	}
+	ub4 prefetch_rows = static_cast<ub4>(MinValue<idx_t>(effective_prefetch, NumericLimits<ub4>::Maximum()));
 	CheckOCIError(OCIAttrSet(stmt, OCI_HTYPE_STMT, &prefetch_rows, 0, OCI_ATTR_PREFETCH_ROWS, errhp), errhp,
 	              "Failed to set OCI prefetch rows");
 
 	ub4 prefetch_mem = static_cast<ub4>(OracleEffectivePrefetchMemory(settings));
 	CheckOCIError(OCIAttrSet(stmt, OCI_HTYPE_STMT, &prefetch_mem, 0, OCI_ATTR_PREFETCH_MEMORY, errhp), errhp,
 	              "Failed to set OCI prefetch memory");
+}
+
+void StripOptionalAndCollectStatic(unique_ptr<Expression> expr, vector<unique_ptr<Expression>> &out) {
+	if (!expr || ExpressionFilter::IsOptionalExpression(*expr)) {
+		return;
+	}
+	if (expr->GetExpressionClass() == ExpressionClass::BOUND_CONJUNCTION &&
+	    expr->GetExpressionType() == ExpressionType::CONJUNCTION_AND) {
+		auto &conj = expr->Cast<BoundConjunctionExpression>();
+		for (auto &child : conj.GetChildrenMutable()) {
+			StripOptionalAndCollectStatic(std::move(child), out);
+		}
+		return;
+	}
+	out.push_back(std::move(expr));
+}
+
+void InitializeFallbackFilterExpression(const TableFunctionInitInput &input, OracleScanState &state) {
+	if (!input.op || input.op->type != PhysicalOperatorType::TABLE_SCAN) {
+		return;
+	}
+	const auto &scan = input.op->Cast<PhysicalTableScan>();
+	if (!scan.table_filters || (!scan.table_filters->HasFilters() && !scan.table_filters->HasMultiColumnFilters())) {
+		return;
+	}
+
+	vector<unique_ptr<Expression>> static_filter_exprs;
+	for (const auto &entry : *scan.table_filters) {
+		const auto proj_idx = entry.GetIndex();
+		if (!proj_idx.IsValid()) {
+			continue;
+		}
+		const idx_t output_col_idx = proj_idx.GetIndex();
+		if (output_col_idx >= scan.types.size()) {
+			continue;
+		}
+		const BoundReferenceExpression col_ref(scan.types[output_col_idx], output_col_idx);
+		auto expr = entry.Filter().ToExpression(col_ref);
+		StripOptionalAndCollectStatic(std::move(expr), static_filter_exprs);
+	}
+
+	for (const auto &mc_filter : scan.table_filters->GetMultiColumnFilters()) {
+		if (!mc_filter || mc_filter->filter_type != TableFilterType::EXPRESSION_FILTER) {
+			continue;
+		}
+		const auto &ef = mc_filter->Cast<ExpressionFilter>();
+		if (!ef.expr) {
+			continue;
+		}
+		auto expr_copy = ef.expr->Copy();
+		bool valid_remap = true;
+		ExpressionIterator::EnumerateExpression(expr_copy, [&](Expression &node) {
+			if (node.GetExpressionClass() == ExpressionClass::BOUND_REF) {
+				auto &ref = node.Cast<BoundReferenceExpression>();
+				const idx_t ref_idx = ref.Index();
+				if (ref_idx >= ef.column_indexes.size() || !ef.column_indexes[ref_idx].IsValid()) {
+					valid_remap = false;
+					return;
+				}
+				const idx_t mapped_idx = ef.column_indexes[ref_idx].GetIndex();
+				if (mapped_idx >= scan.types.size()) {
+					valid_remap = false;
+					return;
+				}
+				ref.IndexMutable() = mapped_idx;
+			}
+		});
+		if (valid_remap) {
+			StripOptionalAndCollectStatic(std::move(expr_copy), static_filter_exprs);
+		}
+	}
+
+	if (static_filter_exprs.empty()) {
+		return;
+	}
+	if (static_filter_exprs.size() == 1) {
+		state.fallback_filter_expr = std::move(static_filter_exprs[0]);
+	} else {
+		auto conj = make_uniq<BoundConjunctionExpression>(ExpressionType::CONJUNCTION_AND);
+		for (auto &expr : static_filter_exprs) {
+			conj->GetChildrenMutable().push_back(std::move(expr));
+		}
+		state.fallback_filter_expr = std::move(conj);
+	}
 }
 
 void ApplyNCharDefineAttributes(OCIDefine *define, OCIError *errhp) {
@@ -114,6 +233,55 @@ void ApplyNCharDefineAttributes(OCIDefine *define, OCIError *errhp) {
 	ub2 csid = OCI_CHARSET_AL32UTF8;
 	CheckOCIError(OCIAttrSet(define, OCI_HTYPE_DEFINE, &csid, 0, OCI_ATTR_CHARSET_ID, errhp), errhp,
 	              "Failed to set OCI define charset ID");
+}
+
+OracleScanDefinePlan ChooseScanDefinePlan(const LogicalType &target_type, ub2 oracle_oci_type,
+                                          const string &oracle_type_name, ub4 fallback_size, ub1 charset_form) {
+	switch (target_type.id()) {
+	case LogicalTypeId::BIGINT:
+		return {SQLT_INT, static_cast<ub4>(sizeof(int64_t)), 0, SQLCS_IMPLICIT};
+	case LogicalTypeId::FLOAT:
+		return {SQLT_BFLOAT, static_cast<ub4>(sizeof(float)), 0, SQLCS_IMPLICIT};
+	case LogicalTypeId::DOUBLE:
+		return {SQLT_BDOUBLE, static_cast<ub4>(sizeof(double)), 0, SQLCS_IMPLICIT};
+	case LogicalTypeId::DECIMAL:
+		return {SQLT_NUM, 21, 0, SQLCS_IMPLICIT};
+	case LogicalTypeId::TIMESTAMP:
+	case LogicalTypeId::TIMESTAMP_TZ:
+		if (oracle_oci_type == SQLT_DAT || (oracle_oci_type == 0 && oracle_type_name == "DATE")) {
+			return {SQLT_DAT, 7, 0, SQLCS_IMPLICIT};
+		}
+		if (oracle_oci_type == SQLT_TIMESTAMP) {
+			return {SQLT_TIMESTAMP, static_cast<ub4>(sizeof(OCIDateTime *)), OCI_DTYPE_TIMESTAMP, SQLCS_IMPLICIT};
+		}
+		if (oracle_oci_type == SQLT_TIMESTAMP_TZ) {
+			return {SQLT_TIMESTAMP_TZ, static_cast<ub4>(sizeof(OCIDateTime *)), OCI_DTYPE_TIMESTAMP_TZ, SQLCS_IMPLICIT};
+		}
+		if (oracle_oci_type == SQLT_TIMESTAMP_LTZ) {
+			return {SQLT_TIMESTAMP_LTZ, static_cast<ub4>(sizeof(OCIDateTime *)), OCI_DTYPE_TIMESTAMP_LTZ,
+			        SQLCS_IMPLICIT};
+		}
+		return {SQLT_CHR, fallback_size, 0, SQLCS_IMPLICIT};
+	case LogicalTypeId::BLOB:
+		return {SQLT_BIN, fallback_size, 0, SQLCS_IMPLICIT};
+	default:
+		return {SQLT_CHR, fallback_size, 0, charset_form};
+	}
+}
+
+string FormatOCIErrorMessage(sword status, OCIError *errhp, const string &msg) {
+	if (status == OCI_INVALID_HANDLE || !errhp) {
+		return StringUtil::Format("%s: Invalid OCI handle (status=%d)", msg, static_cast<int>(status));
+	}
+	text errbuf[512] = {0};
+	sb4 errcode = 0;
+	const sword get_rc = OCIErrorGet(reinterpret_cast<dvoid *>(errhp), static_cast<ub4>(1), nullptr, &errcode, errbuf,
+	                                 static_cast<ub4>(sizeof(errbuf)), OCI_HTYPE_ERROR);
+	if (get_rc != OCI_SUCCESS) {
+		return StringUtil::Format("%s: OCI call failed with status %d (OCIErrorGet returned %d)", msg,
+		                          static_cast<int>(status), static_cast<int>(get_rc));
+	}
+	return StringUtil::Format("%s: %s (Error code: %d)", msg, string(reinterpret_cast<char *>(errbuf)), errcode);
 }
 
 unique_ptr<FunctionData> OracleBindInternal(ClientContext &context, const string &connection_string,
@@ -268,6 +436,571 @@ unique_ptr<FunctionData> OracleBindInternal(ClientContext &context, const string
 	return result;
 }
 
+constexpr idx_t PARALLEL_SCAN_MIN_ROWS = 100000;
+constexpr idx_t PARALLEL_SCAN_MAX_WORKERS = 8;
+constexpr idx_t PARALLEL_SCAN_MAX_CHUNKS = 16;
+
+struct OracleExtentRun {
+	uint64_t relative_fno = 0;
+	uint64_t start_block = 0;
+	uint64_t blocks = 0;
+};
+
+struct OracleRowidRange {
+	uint64_t lo_rfno = 0;
+	uint64_t lo_block = 0;
+	uint64_t hi_rfno = 0;
+	uint64_t hi_block = 0;
+};
+
+bool IsPositiveIntegerString(const string &value) {
+	if (value.empty()) {
+		return false;
+	}
+	bool has_nonzero = false;
+	for (const char c : value) {
+		if (c < '0' || c > '9') {
+			return false;
+		}
+		if (c != '0') {
+			has_nonzero = true;
+		}
+	}
+	return has_nonzero;
+}
+
+bool TryParseUInt64(const string &raw, uint64_t &out) {
+	string trimmed = raw;
+	StringUtil::Trim(trimmed);
+	if (trimmed.empty()) {
+		return false;
+	}
+	uint64_t result = 0;
+	for (const char c : trimmed) {
+		if (c < '0' || c > '9') {
+			return false;
+		}
+		const uint64_t digit = static_cast<uint64_t>(c - '0');
+		if (result > (NumericLimits<uint64_t>::Maximum() - digit) / 10) {
+			return false;
+		}
+		result = result * 10 + digit;
+	}
+	out = result;
+	return true;
+}
+
+bool IsValidRowidString(const string &value) {
+	if (value.empty() || value.size() > 64) {
+		return false;
+	}
+	for (const char c : value) {
+		const bool is_alpha = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z');
+		const bool is_digit = (c >= '0' && c <= '9');
+		if (!is_alpha && !is_digit && c != '+' && c != '/') {
+			return false;
+		}
+	}
+	return true;
+}
+
+void PrepareScanStream(OracleScanStreamState &stream, const OracleBindData &bind, const OracleScanState &gstate,
+                       const string &sql, bool reuse_existing_connection) {
+	stream.StopPrefetchThread();
+	stream.stmt.reset();
+	stream.define_plans = gstate.define_plans;
+	stream.defines.assign(stream.define_plans.size(), nullptr);
+	stream.fetch_size = gstate.fetch_size;
+	stream.executed_query = sql;
+	stream.executed = false;
+	stream.finished = false;
+	stream.full_batches = 0;
+	stream.prefetch_pending = false;
+	stream.prefetch_worker_started = false;
+	stream.prefetch_in_flight = false;
+	stream.prefetch_stop = false;
+	stream.prefetch_target_slot = 1;
+
+	if (!reuse_existing_connection || !stream.conn_handle) {
+		for (auto &slot : stream.slots) {
+			slot = OracleScanBufferSlot();
+		}
+		stream.worker_err.reset();
+		stream.err = nullptr;
+		stream.conn_handle =
+		    OracleConnectionManager::Instance().Acquire(bind.connection_string, bind.wallet_path, bind.settings);
+	} else {
+		for (auto &slot : stream.slots) {
+			slot.fetch_status = OCI_SUCCESS;
+			slot.rows_fetched = 0;
+			slot.truncation_ora1406 = false;
+			slot.has_error = false;
+			slot.error_message.clear();
+		}
+	}
+
+	auto ctx = stream.conn_handle->Get();
+	stream.err = ctx->errhp;
+
+	if (bind.settings.debug_show_queries || OracleDebugEnabled()) {
+		fprintf(stderr, "[oracle] PrepareScanStream: preparing query: %s\n", stream.executed_query.c_str());
+	}
+
+	stream.stmt = PrepareOCIStatement(ctx->svchp, ctx->errhp, stream.executed_query, "Failed to prepare OCI statement");
+	ApplyScanStatementAttributes(stream.stmt.get(), ctx->errhp, bind.settings, bind.pushed_limit);
+	stream.AllocateBufferSlot(0);
+	stream.BindSlotDefines(0);
+
+	idx_t scan_buffer_bytes = 0;
+	const auto &slot0 = stream.slots[0];
+	for (const auto &buffer : slot0.buffers) {
+		scan_buffer_bytes += buffer.size();
+	}
+	for (const auto &dt_array : slot0.datetime_arrays) {
+		scan_buffer_bytes += dt_array.Size() * sizeof(OCIDateTime *);
+	}
+	OracleDebugRecordScanBufferBytes(scan_buffer_bytes);
+}
+
+void FetchNextChunkFromStream(ClientContext &context, const OracleBindData &bind, const OracleScanState &gstate,
+                              OracleScanStreamState &stream, DataChunk &output) {
+	if (stream.finished) {
+		output.SetChildCardinality(0);
+		return;
+	}
+
+	auto ctx = stream.conn_handle->Get();
+	idx_t current_slot_idx = 0;
+
+	if (!stream.executed) {
+		auto &slot0 = stream.slots[0];
+		slot0.has_error = false;
+		slot0.error_message.clear();
+		slot0.truncation_ora1406 = false;
+		slot0.rows_fetched = 0;
+
+		const auto &sql_to_execute = stream.executed_query.empty() ? bind.query : stream.executed_query;
+		if (bind.settings.debug_show_queries || OracleDebugEnabled()) {
+			fprintf(stderr, "[oracle] executing SQL (once): %s\n", sql_to_execute.c_str());
+		}
+		OracleDebugRecordQuery(sql_to_execute);
+		const sword status = OCIStmtExecute(ctx->svchp, stream.stmt.get(), ctx->errhp,
+		                                    static_cast<ub4>(stream.fetch_size), 0, nullptr, nullptr, OCI_DEFAULT);
+		if (status != OCI_SUCCESS && status != OCI_SUCCESS_WITH_INFO && status != OCI_NO_DATA) {
+			CheckOCIError(status, ctx->errhp, "Failed to execute OCI statement");
+		}
+		slot0.fetch_status = status;
+		slot0.truncation_ora1406 = (status == OCI_SUCCESS_WITH_INFO && OCIErrorCodeMatches(ctx->errhp, 1406));
+		ub4 rows_fetched = 0;
+		CheckOCIError(
+		    OCIAttrGet(stream.stmt.get(), OCI_HTYPE_STMT, &rows_fetched, nullptr, OCI_ATTR_ROWS_FETCHED, ctx->errhp),
+		    ctx->errhp, "Failed to get rows fetched");
+		slot0.rows_fetched = rows_fetched;
+		stream.executed = true;
+		if (status != OCI_NO_DATA && slot0.rows_fetched == stream.fetch_size) {
+			stream.full_batches = 1;
+		}
+	} else if (stream.prefetch_pending) {
+		stream.WaitForPrefetch();
+		current_slot_idx = stream.prefetch_target_slot;
+		if (stream.slots[current_slot_idx].has_error) {
+			throw IOException("%s", stream.slots[current_slot_idx].error_message.c_str());
+		}
+	} else {
+		auto &slot0 = stream.slots[0];
+		slot0.has_error = false;
+		slot0.error_message.clear();
+		slot0.truncation_ora1406 = false;
+		slot0.rows_fetched = 0;
+
+		const sword status = OCIStmtFetch2(stream.stmt.get(), ctx->errhp, static_cast<ub4>(stream.fetch_size),
+		                                   OCI_FETCH_NEXT, 0, OCI_DEFAULT);
+		if (status != OCI_SUCCESS && status != OCI_SUCCESS_WITH_INFO && status != OCI_NO_DATA) {
+			CheckOCIError(status, ctx->errhp, "Failed to fetch OCI data");
+		}
+		slot0.fetch_status = status;
+		slot0.truncation_ora1406 = (status == OCI_SUCCESS_WITH_INFO && OCIErrorCodeMatches(ctx->errhp, 1406));
+		ub4 rows_fetched = 0;
+		CheckOCIError(
+		    OCIAttrGet(stream.stmt.get(), OCI_HTYPE_STMT, &rows_fetched, nullptr, OCI_ATTR_ROWS_FETCHED, ctx->errhp),
+		    ctx->errhp, "Failed to get rows fetched");
+		slot0.rows_fetched = rows_fetched;
+		if (status != OCI_NO_DATA && slot0.rows_fetched == stream.fetch_size) {
+			stream.full_batches++;
+		}
+	}
+
+	const auto &slot = stream.slots[current_slot_idx];
+	OracleDebugRecordFetch(slot.rows_fetched);
+	if (OracleDebugEnabled()) {
+		fprintf(stderr, "[oracle] fetch status=%d rows=%u\n", slot.fetch_status,
+		        static_cast<uint32_t>(slot.rows_fetched));
+	}
+
+	vector<bool> col_all_valid(gstate.active_bind_cols.size(), true);
+	for (idx_t active_idx = 0; active_idx < gstate.active_bind_cols.size(); active_idx++) {
+		const auto &inds = slot.indicators[active_idx];
+		uint16_t ind_mask = 0;
+		for (idx_t r = 0; r < slot.rows_fetched; r++) {
+			ind_mask = static_cast<uint16_t>(ind_mask | static_cast<uint16_t>(inds[r]));
+		}
+		col_all_valid[active_idx] = (ind_mask == 0);
+		if (ind_mask != 0) {
+			for (idx_t r = 0; r < slot.rows_fetched; r++) {
+				const sb2 ind = inds[r];
+				if (ind == -2 || ind > 0) {
+					const auto &col_name = gstate.active_col_names[active_idx];
+					throw IOException("Oracle value for column \"%s\" exceeds the bounded fetch buffer",
+					                  col_name.c_str());
+				}
+			}
+		}
+	}
+	if (slot.truncation_ora1406) {
+		throw IOException("Oracle fetch returned diagnostic information; a value may exceed the bounded fetch buffer");
+	}
+
+	if (slot.fetch_status == OCI_NO_DATA && slot.rows_fetched == 0) {
+		stream.finished = true;
+		output.SetChildCardinality(0);
+		return;
+	}
+
+	const auto &output_types = output.GetTypes();
+	auto populate_output_column = [&](idx_t col_idx, idx_t active_idx) {
+		const auto &plan = gstate.define_plans[active_idx];
+		const bool is_datetime = plan.datetime_dtype != 0;
+		const OracleColumnBatch batch {
+		    slot.rows_fetched,
+		    plan.define_type,
+		    is_datetime ? nullptr : slot.buffers[active_idx].data(),
+		    plan.element_size,
+		    is_datetime ? slot.datetime_arrays[active_idx].Data() : nullptr,
+		    ctx->authp,
+		    ctx->errhp,
+		    slot.indicators[active_idx].data(),
+		    slot.return_lens[active_idx].data(),
+		    col_all_valid[active_idx],
+		    output_types[col_idx],
+		    gstate.active_col_names[active_idx],
+		    gstate.active_oracle_types[active_idx],
+		};
+		PopulateOracleOutputColumn(context, output.data[col_idx], batch);
+	};
+
+	for (idx_t col_idx = 0; col_idx < output.ColumnCount(); col_idx++) {
+		if (col_idx >= gstate.output_to_active_idx.size()) {
+			continue;
+		}
+		const idx_t active_idx = gstate.output_to_active_idx[col_idx];
+		if (active_idx == DConstants::INVALID_INDEX || active_idx >= gstate.define_plans.size()) {
+			continue;
+		}
+		if (gstate.define_plans[active_idx].datetime_dtype != 0) {
+			populate_output_column(col_idx, active_idx);
+		}
+	}
+
+	if (slot.fetch_status != OCI_NO_DATA && stream.full_batches >= 2) {
+		const idx_t next_slot_idx = 1 - current_slot_idx;
+		stream.AllocateBufferSlot(next_slot_idx);
+		stream.BindSlotDefines(next_slot_idx);
+		stream.StartPrefetchForSlot(next_slot_idx);
+	}
+
+	for (idx_t col_idx = 0; col_idx < output.ColumnCount(); col_idx++) {
+		if (col_idx >= gstate.output_to_active_idx.size()) {
+			continue;
+		}
+		const idx_t active_idx = gstate.output_to_active_idx[col_idx];
+		if (active_idx == DConstants::INVALID_INDEX || active_idx >= gstate.define_plans.size()) {
+			continue;
+		}
+		if (gstate.define_plans[active_idx].datetime_dtype == 0) {
+			populate_output_column(col_idx, active_idx);
+		}
+	}
+
+	output.SetChildCardinality(slot.rows_fetched);
+	if (slot.fetch_status == OCI_NO_DATA) {
+		stream.finished = true;
+	}
+}
+
+vector<OracleParallelSplit> TryPlanParallelSplits(const OracleBindData &bind) {
+	const idx_t conn_limit = OracleEffectiveConnectionLimit(bind.settings);
+	if (!bind.is_base_table || !bind.estimated_rows.IsValid() ||
+	    bind.estimated_rows.GetIndex() < PARALLEL_SCAN_MIN_ROWS || conn_limit < 2) {
+		if (OracleDebugEnabled()) {
+			fprintf(stderr,
+			        "[oracle] TryPlanParallelSplits: skipped (base=%d, est_valid=%d, est=%llu, conn_limit=%llu)\n",
+			        bind.is_base_table ? 1 : 0, bind.estimated_rows.IsValid() ? 1 : 0,
+			        static_cast<unsigned long long>(bind.estimated_rows.IsValid() ? bind.estimated_rows.GetIndex() : 0),
+			        static_cast<unsigned long long>(conn_limit));
+		}
+		return {};
+	}
+	if (bind.direct_from_sql.empty() || StringUtil::Upper(bind.direct_from_sql).find(" AS OF ") != string::npos) {
+		return {};
+	}
+	if (bind.pushed_limit.IsValid() || bind.pushed_offset.IsValid() || !bind.pushed_order_by.empty() ||
+	    bind.has_pushed_aggregate || bind.pushed_distinct) {
+		return {};
+	}
+	if (HasDuplicateColumnNames(bind.original_names) || bind.schema_name.empty() || bind.table_name.empty()) {
+		return {};
+	}
+
+	const idx_t max_workers = MinValue<idx_t>(conn_limit, PARALLEL_SCAN_MAX_WORKERS);
+
+	try {
+		OraclePartitionMetadata part_meta;
+		if (bind.catalog_state) {
+			part_meta = bind.catalog_state->LoadPartitionMetadata(bind.schema_name, bind.table_name);
+		}
+		if (part_meta.is_partitioned && part_meta.partition_names.size() < 2) {
+			return {};
+		}
+
+		OracleConnection plan_conn;
+		plan_conn.Connect(bind.connection_string, bind.wallet_path, bind.settings);
+
+		string scn_str;
+		try {
+			auto scn_res = plan_conn.Query("SELECT CURRENT_SCN FROM V$DATABASE");
+			if (!scn_res.rows.empty() && !scn_res.rows[0].empty()) {
+				scn_str = scn_res.rows[0][0];
+			}
+		} catch (...) {
+			scn_str.clear();
+		}
+		if (scn_str.empty()) {
+			auto scn_res = plan_conn.Query("SELECT DBMS_FLASHBACK.GET_SYSTEM_CHANGE_NUMBER FROM DUAL");
+			if (!scn_res.rows.empty() && !scn_res.rows[0].empty()) {
+				scn_str = scn_res.rows[0][0];
+			}
+		}
+		StringUtil::Trim(scn_str);
+		if (!IsPositiveIntegerString(scn_str)) {
+			return {};
+		}
+
+		const auto quoted_schema = KeywordHelper::WriteQuotedAndEscaped(bind.schema_name, '"');
+		const auto quoted_table = KeywordHelper::WriteQuotedAndEscaped(bind.table_name, '"');
+
+		// Verify Oracle accepts flashback AS OF SCN on this table before committing to
+		// parallel splits; freshly created or recently altered tables can reject AS OF SCN
+		// with ORA-01466 until Oracle's DDL/SCN mapping advances.
+		plan_conn.Query(StringUtil::Format("SELECT 1 FROM %s.%s AS OF SCN %s WHERE 1 = 0", quoted_schema.c_str(),
+		                                   quoted_table.c_str(), scn_str.c_str()));
+
+		if (part_meta.is_partitioned && part_meta.partition_names.size() >= 2) {
+			const idx_t metadata_limit =
+			    OracleEffectiveMetadataResultLimit(bind.catalog_state ? bind.catalog_state->settings : bind.settings);
+			if (part_meta.partition_names.size() >= metadata_limit) {
+				return {};
+			}
+			vector<OracleParallelSplit> splits;
+			splits.reserve(part_meta.partition_names.size());
+			for (const auto &part_name : part_meta.partition_names) {
+				if (part_name.empty()) {
+					return {};
+				}
+				OracleParallelSplit split;
+				split.from_sql =
+				    StringUtil::Format("%s.%s PARTITION (%s) AS OF SCN %s", quoted_schema.c_str(), quoted_table.c_str(),
+				                       KeywordHelper::WriteQuotedAndEscaped(part_name, '"').c_str(), scn_str.c_str());
+				splits.push_back(std::move(split));
+			}
+			return splits;
+		}
+
+		// USER_EXTENTS omits RELATIVE_FNO and BLOCK_ID; ROWID range synthesis requires DBA_EXTENTS.
+		OracleResult extent_res;
+		if (bind.owner_is_session_user) {
+			extent_res = plan_conn.QueryWithStringBinds("SELECT o.data_object_id, e.relative_fno, e.block_id, e.blocks "
+			                                            "FROM dba_extents e "
+			                                            "JOIN user_objects o ON o.object_name = e.segment_name "
+			                                            "WHERE e.owner = :1 "
+			                                            "AND e.segment_name = :2 "
+			                                            "AND e.segment_type = 'TABLE' "
+			                                            "AND o.object_type = 'TABLE' "
+			                                            "AND o.subobject_name IS NULL "
+			                                            "AND o.data_object_id IS NOT NULL "
+			                                            "ORDER BY e.relative_fno, e.block_id",
+			                                            {bind.schema_name, bind.table_name});
+		} else {
+			extent_res = plan_conn.QueryWithStringBinds(
+			    "SELECT o.data_object_id, e.relative_fno, e.block_id, e.blocks "
+			    "FROM dba_extents e "
+			    "JOIN all_objects o ON o.owner = e.owner AND o.object_name = e.segment_name "
+			    "WHERE e.owner = :1 "
+			    "AND e.segment_name = :2 "
+			    "AND e.segment_type = 'TABLE' "
+			    "AND o.object_type = 'TABLE' "
+			    "AND o.subobject_name IS NULL "
+			    "AND o.data_object_id IS NOT NULL "
+			    "ORDER BY e.relative_fno, e.block_id",
+			    {bind.schema_name, bind.table_name});
+		}
+
+		if (extent_res.rows.empty()) {
+			return {};
+		}
+
+		bool has_data_object_id = false;
+		uint64_t data_object_id = 0;
+		uint64_t total_blocks = 0;
+		vector<OracleExtentRun> raw_extents;
+		raw_extents.reserve(extent_res.rows.size());
+
+		for (const auto &row : extent_res.rows) {
+			if (row.size() < 4) {
+				return {};
+			}
+			uint64_t obj_id = 0;
+			uint64_t rfno = 0;
+			uint64_t block_id = 0;
+			uint64_t blocks = 0;
+			if (!TryParseUInt64(row[0], obj_id) || !TryParseUInt64(row[1], rfno) || !TryParseUInt64(row[2], block_id) ||
+			    !TryParseUInt64(row[3], blocks) || blocks == 0) {
+				return {};
+			}
+			if (block_id > NumericLimits<uint64_t>::Maximum() - blocks ||
+			    total_blocks > NumericLimits<uint64_t>::Maximum() - blocks) {
+				return {};
+			}
+			if (!has_data_object_id) {
+				data_object_id = obj_id;
+				has_data_object_id = true;
+			} else if (obj_id != data_object_id) {
+				return {};
+			}
+			total_blocks += blocks;
+			raw_extents.push_back({rfno, block_id, blocks});
+		}
+
+		if (total_blocks < 2) {
+			return {};
+		}
+
+		std::sort(raw_extents.begin(), raw_extents.end(), [](const OracleExtentRun &a, const OracleExtentRun &b) {
+			if (a.relative_fno != b.relative_fno) {
+				return a.relative_fno < b.relative_fno;
+			}
+			return a.start_block < b.start_block;
+		});
+
+		vector<OracleExtentRun> runs;
+		runs.reserve(raw_extents.size());
+		for (const auto &ext : raw_extents) {
+			if (!runs.empty() && runs.back().relative_fno == ext.relative_fno) {
+				const uint64_t prev_end = runs.back().start_block + runs.back().blocks;
+				if (ext.start_block < prev_end) {
+					return {};
+				}
+				if (ext.start_block == prev_end) {
+					runs.back().blocks += ext.blocks;
+					continue;
+				}
+			}
+			runs.push_back(ext);
+		}
+
+		const uint64_t target_chunks = MinValue<uint64_t>(
+		    MinValue<uint64_t>(static_cast<uint64_t>(max_workers) * 2, total_blocks), PARALLEL_SCAN_MAX_CHUNKS);
+		if (target_chunks < 2) {
+			return {};
+		}
+
+		vector<OracleRowidRange> ranges;
+		ranges.reserve(static_cast<size_t>(target_chunks));
+		const uint64_t base_chunk_blocks = total_blocks / target_chunks;
+		const uint64_t extra_blocks = total_blocks % target_chunks;
+
+		size_t run_idx = 0;
+		uint64_t offset_in_run = 0;
+		for (uint64_t chunk_idx = 0; chunk_idx < target_chunks && run_idx < runs.size(); chunk_idx++) {
+			uint64_t remaining = base_chunk_blocks + (chunk_idx < extra_blocks ? 1 : 0);
+			if (remaining == 0) {
+				continue;
+			}
+			const uint64_t lo_rfno = runs[run_idx].relative_fno;
+			const uint64_t lo_block = runs[run_idx].start_block + offset_in_run;
+			uint64_t hi_rfno = lo_rfno;
+			uint64_t hi_block = lo_block;
+
+			while (remaining > 0 && run_idx < runs.size()) {
+				const auto &run = runs[run_idx];
+				const uint64_t avail = run.blocks - offset_in_run;
+				const uint64_t take = MinValue<uint64_t>(remaining, avail);
+				hi_rfno = run.relative_fno;
+				hi_block = run.start_block + offset_in_run + take - 1;
+				offset_in_run += take;
+				remaining -= take;
+				if (offset_in_run == run.blocks) {
+					run_idx++;
+					offset_in_run = 0;
+				}
+			}
+			ranges.push_back({lo_rfno, lo_block, hi_rfno, hi_block});
+		}
+
+		if (ranges.size() < 2 || run_idx != runs.size() || offset_in_run != 0) {
+			return {};
+		}
+
+		vector<string> union_selects;
+		union_selects.reserve(ranges.size());
+		const string obj_id_str = std::to_string(data_object_id);
+		for (const auto &range : ranges) {
+			union_selects.push_back(StringUtil::Format(
+			    "SELECT ROWIDTOCHAR(DBMS_ROWID.ROWID_CREATE(1, %s, %s, %s, 0)), "
+			    "ROWIDTOCHAR(DBMS_ROWID.ROWID_CREATE(1, %s, %s, %s, 32767)) FROM DUAL",
+			    obj_id_str.c_str(), std::to_string(range.lo_rfno).c_str(), std::to_string(range.lo_block).c_str(),
+			    obj_id_str.c_str(), std::to_string(range.hi_rfno).c_str(), std::to_string(range.hi_block).c_str()));
+		}
+
+		auto rowid_res = plan_conn.Query(StringUtil::Join(union_selects, " UNION ALL "));
+		if (rowid_res.rows.size() != ranges.size()) {
+			return {};
+		}
+
+		const string base_from_sql =
+		    StringUtil::Format("%s.%s AS OF SCN %s", quoted_schema.c_str(), quoted_table.c_str(), scn_str.c_str());
+		vector<OracleParallelSplit> splits;
+		splits.reserve(rowid_res.rows.size());
+		for (const auto &row : rowid_res.rows) {
+			if (row.size() < 2) {
+				return {};
+			}
+			string lo_rid = row[0];
+			string hi_rid = row[1];
+			StringUtil::Trim(lo_rid);
+			StringUtil::Trim(hi_rid);
+			if (!IsValidRowidString(lo_rid) || !IsValidRowidString(hi_rid)) {
+				return {};
+			}
+			OracleParallelSplit split;
+			split.from_sql = base_from_sql;
+			split.extra_where = StringUtil::Format("ROWID BETWEEN CHARTOROWID('%s') AND CHARTOROWID('%s')",
+			                                       lo_rid.c_str(), hi_rid.c_str());
+			splits.push_back(std::move(split));
+		}
+		return splits;
+	} catch (const std::exception &ex) {
+		if (OracleDebugEnabled()) {
+			fprintf(stderr, "[oracle] TryPlanParallelSplits fallback: %s\n", ex.what());
+		}
+		return {};
+	} catch (...) {
+		if (OracleDebugEnabled()) {
+			fprintf(stderr, "[oracle] TryPlanParallelSplits fallback: unknown exception\n");
+		}
+		return {};
+	}
+}
+
 } // namespace
 
 OracleBindData::OracleBindData() {
@@ -294,6 +1027,18 @@ unique_ptr<FunctionData> OracleBindData::Copy() const {
 	copy->settings = settings;
 	copy->table_entry = table_entry;
 	copy->estimated_rows = estimated_rows;
+	copy->pushed_limit = pushed_limit;
+	copy->pushed_offset = pushed_offset;
+	copy->pushed_order_by = pushed_order_by;
+	copy->pushed_select_exprs = pushed_select_exprs;
+	copy->pushed_group_by = pushed_group_by;
+	copy->pushed_distinct = pushed_distinct;
+	copy->has_pushed_aggregate = has_pushed_aggregate;
+	copy->is_base_table = is_base_table;
+	copy->owner_is_session_user = owner_is_session_user;
+	copy->schema_name = schema_name;
+	copy->table_name = table_name;
+	copy->catalog_state = catalog_state;
 	return copy;
 }
 
@@ -307,9 +1052,260 @@ bool OracleBindData::Equals(const FunctionData &other) const {
 	       original_types == other_bind_data.original_types &&
 	       converted_select_exprs == other_bind_data.converted_select_exprs &&
 	       oracle_type_names == other_bind_data.oracle_type_names &&
-	       pushdown_eligible == other_bind_data.pushdown_eligible && oci_sizes == other_bind_data.oci_sizes &&
-	       pushdown_clauses == other_bind_data.pushdown_clauses && charset_forms == other_bind_data.charset_forms &&
-	       table_entry == other_bind_data.table_entry && settings == other_bind_data.settings;
+	       pushdown_eligible == other_bind_data.pushdown_eligible && oci_types == other_bind_data.oci_types &&
+	       oci_sizes == other_bind_data.oci_sizes && pushdown_clauses == other_bind_data.pushdown_clauses &&
+	       charset_forms == other_bind_data.charset_forms && table_entry == other_bind_data.table_entry &&
+	       pushed_limit == other_bind_data.pushed_limit && pushed_offset == other_bind_data.pushed_offset &&
+	       pushed_order_by == other_bind_data.pushed_order_by &&
+	       pushed_select_exprs == other_bind_data.pushed_select_exprs &&
+	       pushed_group_by == other_bind_data.pushed_group_by && pushed_distinct == other_bind_data.pushed_distinct &&
+	       has_pushed_aggregate == other_bind_data.has_pushed_aggregate &&
+	       is_base_table == other_bind_data.is_base_table &&
+	       owner_is_session_user == other_bind_data.owner_is_session_user &&
+	       schema_name == other_bind_data.schema_name && table_name == other_bind_data.table_name &&
+	       settings == other_bind_data.settings;
+}
+
+OracleScanStreamState::~OracleScanStreamState() {
+	StopPrefetchThread();
+}
+
+void OracleScanStreamState::AllocateBufferSlot(idx_t slot_idx) {
+	auto &slot = slots[slot_idx];
+	if (slot.allocated) {
+		return;
+	}
+	auto ctx = conn_handle->Get();
+	const idx_t col_count = define_plans.size();
+	slot.buffers.resize(col_count);
+	slot.datetime_arrays.resize(col_count);
+	slot.indicators.resize(col_count);
+	slot.return_lens.resize(col_count);
+
+	for (idx_t i = 0; i < col_count; i++) {
+		const auto &plan = define_plans[i];
+		slot.indicators[i].resize(fetch_size);
+		slot.return_lens[i].resize(fetch_size);
+		if (plan.datetime_dtype != 0) {
+			slot.datetime_arrays[i] = OCIDateTimeArray(ctx->envhp, ctx->errhp, plan.datetime_dtype, fetch_size);
+		} else {
+			slot.buffers[i].resize(static_cast<size_t>(plan.element_size) * static_cast<size_t>(fetch_size));
+		}
+	}
+	slot.allocated = true;
+}
+
+void OracleScanStreamState::BindSlotDefines(idx_t slot_idx) {
+	auto &slot = slots[slot_idx];
+	const idx_t col_count = define_plans.size();
+	for (idx_t i = 0; i < col_count; i++) {
+		const auto &plan = define_plans[i];
+		dvoid *valuep = plan.datetime_dtype != 0 ? static_cast<dvoid *>(slot.datetime_arrays[i].Data())
+		                                         : static_cast<dvoid *>(slot.buffers[i].data());
+		CheckOCIError(OCIDefineByPos(stmt.get(), &defines[i], err, static_cast<ub4>(i + 1), valuep,
+		                             static_cast<sb4>(plan.element_size), plan.define_type, slot.indicators[i].data(),
+		                             slot.return_lens[i].data(), nullptr, OCI_DEFAULT),
+		              err, "Failed to define OCI column");
+		if (plan.define_type == SQLT_CHR && plan.charset_form == SQLCS_NCHAR) {
+			ApplyNCharDefineAttributes(defines[i], err);
+		}
+		CheckOCIError(OCIDefineArrayOfStruct(defines[i], err, plan.element_size, sizeof(sb2), sizeof(ub2), 0), err,
+		              "Failed to set OCI array of struct");
+	}
+}
+
+void OracleScanStreamState::StartPrefetchForSlot(idx_t slot_idx) {
+	if (!prefetch_worker_started) {
+		if (!worker_err) {
+			auto ctx = conn_handle->Get();
+			OCIError *raw_worker_err = nullptr;
+			CheckOCIError(
+			    OCIHandleAlloc(ctx->envhp, reinterpret_cast<dvoid **>(&raw_worker_err), OCI_HTYPE_ERROR, 0, nullptr),
+			    ctx->errhp, "Failed to allocate OCI prefetch error handle");
+			worker_err = OCIHandlePtr<OCIError>(raw_worker_err, OCIHandleFreeDeleter {OCI_HTYPE_ERROR});
+		}
+		AllocateBufferSlot(1);
+		prefetch_stop = false;
+
+		prefetch_thread = std::thread([this]() {
+			while (true) {
+				idx_t target_slot = 0;
+				{
+					std::unique_lock<std::mutex> lock(prefetch_mutex);
+					prefetch_cv.wait(lock, [this]() { return prefetch_stop || prefetch_in_flight; });
+					if (prefetch_stop) {
+						return;
+					}
+					target_slot = prefetch_target_slot;
+				}
+
+				auto &slot = slots[target_slot];
+				slot.has_error = false;
+				slot.error_message.clear();
+				slot.truncation_ora1406 = false;
+				slot.rows_fetched = 0;
+				slot.fetch_status = OCI_SUCCESS;
+
+				try {
+					const sword status = OCIStmtFetch2(stmt.get(), worker_err.get(), static_cast<ub4>(fetch_size),
+					                                   OCI_FETCH_NEXT, 0, OCI_DEFAULT);
+					slot.fetch_status = status;
+					if (status != OCI_SUCCESS && status != OCI_SUCCESS_WITH_INFO && status != OCI_NO_DATA) {
+						slot.has_error = true;
+						slot.error_message =
+						    FormatOCIErrorMessage(status, worker_err.get(), "Failed to fetch OCI data");
+					} else {
+						slot.truncation_ora1406 =
+						    (status == OCI_SUCCESS_WITH_INFO && OCIErrorCodeMatches(worker_err.get(), 1406));
+						ub4 rows_fetched = 0;
+						const sword attr_status = OCIAttrGet(stmt.get(), OCI_HTYPE_STMT, &rows_fetched, nullptr,
+						                                     OCI_ATTR_ROWS_FETCHED, worker_err.get());
+						if (attr_status != OCI_SUCCESS && attr_status != OCI_SUCCESS_WITH_INFO) {
+							slot.has_error = true;
+							slot.error_message =
+							    FormatOCIErrorMessage(attr_status, worker_err.get(), "Failed to get rows fetched");
+						} else {
+							slot.rows_fetched = rows_fetched;
+						}
+					}
+				} catch (const std::exception &ex) {
+					slot.has_error = true;
+					slot.error_message = ex.what();
+				} catch (...) {
+					slot.has_error = true;
+					slot.error_message = "Unknown error during OCI background prefetch";
+				}
+
+				{
+					std::lock_guard<std::mutex> lock(prefetch_mutex);
+					prefetch_in_flight = false;
+				}
+				prefetch_cv.notify_one();
+			}
+		});
+		prefetch_worker_started = true;
+	}
+
+	{
+		std::lock_guard<std::mutex> lock(prefetch_mutex);
+		prefetch_target_slot = slot_idx;
+		prefetch_in_flight = true;
+	}
+	prefetch_cv.notify_one();
+	prefetch_pending = true;
+}
+
+void OracleScanStreamState::WaitForPrefetch() {
+	{
+		std::unique_lock<std::mutex> lock(prefetch_mutex);
+		prefetch_cv.wait(lock, [this]() { return !prefetch_in_flight || prefetch_stop; });
+	}
+	prefetch_pending = false;
+}
+
+void OracleScanStreamState::StopPrefetchThread() noexcept {
+	if (!prefetch_worker_started && !prefetch_thread.joinable()) {
+		return;
+	}
+	try {
+		{
+			std::lock_guard<std::mutex> lock(prefetch_mutex);
+			prefetch_stop = true;
+		}
+		prefetch_cv.notify_all();
+		if (prefetch_thread.joinable()) {
+			prefetch_thread.join();
+		}
+		prefetch_worker_started = false;
+		prefetch_in_flight = false;
+		prefetch_pending = false;
+	} catch (...) {
+	}
+}
+
+string BuildOracleScanQuery(const OracleBindData &bind, const vector<idx_t> &active_bind_cols,
+                            const vector<string> &extra_where_clauses, const string &from_override) {
+	vector<string> all_where_clauses;
+	all_where_clauses.reserve(bind.pushdown_clauses.size() + extra_where_clauses.size());
+	for (const auto &clause : bind.pushdown_clauses) {
+		if (!clause.empty()) {
+			all_where_clauses.push_back(clause);
+		}
+	}
+	for (const auto &clause : extra_where_clauses) {
+		if (!clause.empty()) {
+			all_where_clauses.push_back(clause);
+		}
+	}
+	const string where_sql =
+	    all_where_clauses.empty() ? string() : (" WHERE " + StringUtil::Join(all_where_clauses, " AND "));
+
+	const string &from_sql = from_override.empty() ? bind.direct_from_sql : from_override;
+	if (!from_sql.empty()) {
+		string query = bind.pushed_distinct ? "SELECT DISTINCT " : "SELECT ";
+		if (bind.has_pushed_aggregate) {
+			if (active_bind_cols.empty()) {
+				query += bind.pushed_group_by.empty() ? "COUNT(*)" : "1";
+			} else {
+				vector<string> select_items;
+				select_items.reserve(active_bind_cols.size());
+				for (const auto bind_col_idx : active_bind_cols) {
+					if (bind_col_idx < bind.pushed_select_exprs.size()) {
+						select_items.push_back(bind.pushed_select_exprs[bind_col_idx]);
+					}
+				}
+				query += select_items.empty() ? (bind.pushed_group_by.empty() ? "COUNT(*)" : "1")
+				                              : StringUtil::Join(select_items, ", ");
+			}
+		} else if (active_bind_cols.empty()) {
+			query += "1";
+		} else {
+			const auto col_select_exprs = ResolveColumnSelectExprs(bind);
+			vector<string> select_items;
+			select_items.reserve(active_bind_cols.size());
+			for (const auto bind_col_idx : active_bind_cols) {
+				select_items.push_back(col_select_exprs[bind_col_idx]);
+			}
+			query += StringUtil::Join(select_items, ", ");
+		}
+
+		query += " FROM " + from_sql + where_sql;
+		if (!bind.pushed_group_by.empty()) {
+			query += " GROUP BY " + StringUtil::Join(bind.pushed_group_by, ", ");
+		}
+		if (!bind.pushed_order_by.empty()) {
+			query += " ORDER BY " + StringUtil::Join(bind.pushed_order_by, ", ");
+		}
+		if (bind.pushed_offset.IsValid() && bind.pushed_offset.GetIndex() > 0) {
+			query += " OFFSET " + std::to_string(bind.pushed_offset.GetIndex()) + " ROWS";
+		}
+		if (bind.pushed_limit.IsValid()) {
+			query += " FETCH NEXT " + std::to_string(bind.pushed_limit.GetIndex()) + " ROWS ONLY";
+		}
+		return query;
+	}
+
+	bool is_identity = (active_bind_cols.size() == bind.original_names.size());
+	if (is_identity) {
+		for (idx_t i = 0; i < active_bind_cols.size(); i++) {
+			if (active_bind_cols[i] != i) {
+				is_identity = false;
+				break;
+			}
+		}
+	}
+	if (is_identity && all_where_clauses.empty()) {
+		return bind.base_query;
+	}
+	if (active_bind_cols.empty()) {
+		return "SELECT 1 FROM (\n" + bind.base_query + "\n)" + where_sql;
+	}
+	vector<string> select_items;
+	select_items.reserve(active_bind_cols.size());
+	for (const auto bind_col_idx : active_bind_cols) {
+		select_items.push_back(KeywordHelper::WriteQuotedAndEscaped(bind.original_names[bind_col_idx], '"'));
+	}
+	return "SELECT " + StringUtil::Join(select_items, ", ") + " FROM (\n" + bind.base_query + "\n)" + where_sql;
 }
 
 BindInfo OracleGetBindInfo(TableFunctionGetBindInfoInput &input) {
@@ -419,6 +1415,8 @@ unique_ptr<FunctionData> OracleScanBind(ClientContext &context, TableFunctionBin
 		names.emplace_back(col_name);
 	}
 	auto &bind = result->Cast<OracleBindData>();
+	bind.schema_name = schema_name;
+	bind.table_name = table_name;
 	bind.direct_from_sql = from_sql;
 	bind.direct_select_list_sql = StringUtil::Join(bind.converted_select_exprs, ", ");
 	bind.base_query = "SELECT " + bind.direct_select_list_sql + " FROM " + bind.direct_from_sql;
@@ -452,25 +1450,11 @@ unique_ptr<FunctionData> OracleQueryBind(ClientContext &context, TableFunctionBi
 	return result;
 }
 
-unique_ptr<GlobalTableFunctionState> OracleInitGlobal(ClientContext &, TableFunctionInitInput &input) {
+unique_ptr<GlobalTableFunctionState> OracleInitGlobal(ClientContext &context, TableFunctionInitInput &input) {
 	auto &bind = input.bind_data->Cast<OracleBindData>();
-	auto state = make_uniq<OracleScanState>(0);
+	auto state = make_uniq<OracleScanState>();
 
 	state->column_mapping = BuildOutputColumnMapping(input.column_ids, input.projection_ids, bind.column_names.size());
-
-	vector<string> col_select_exprs = bind.converted_select_exprs;
-	if (col_select_exprs.size() != bind.original_names.size()) {
-		auto split_exprs = SplitTopLevelSelectExpressions(bind.direct_select_list_sql);
-		if (split_exprs.size() == bind.original_names.size()) {
-			col_select_exprs = std::move(split_exprs);
-		} else {
-			col_select_exprs.clear();
-			col_select_exprs.reserve(bind.original_names.size());
-			for (const auto &name : bind.original_names) {
-				col_select_exprs.push_back(KeywordHelper::WriteQuotedAndEscaped(name, '"'));
-			}
-		}
-	}
 
 	bool cannot_prune_query_columns = bind.direct_from_sql.empty() && HasDuplicateColumnNames(bind.original_names);
 	if (cannot_prune_query_columns) {
@@ -505,89 +1489,30 @@ unique_ptr<GlobalTableFunctionState> OracleInitGlobal(ClientContext &, TableFunc
 		}
 	}
 
-	string where_sql =
-	    bind.pushdown_clauses.empty() ? string() : (" WHERE " + StringUtil::Join(bind.pushdown_clauses, " AND "));
-	string query_to_run;
-	if (!bind.direct_from_sql.empty()) {
-		if (state->active_bind_cols.empty()) {
-			query_to_run = "SELECT 1 FROM " + bind.direct_from_sql + where_sql;
-		} else {
-			vector<string> select_items;
-			select_items.reserve(state->active_bind_cols.size());
-			for (auto bind_col_idx : state->active_bind_cols) {
-				select_items.push_back(col_select_exprs[bind_col_idx]);
-			}
-			query_to_run =
-			    "SELECT " + StringUtil::Join(select_items, ", ") + " FROM " + bind.direct_from_sql + where_sql;
-		}
+	if (input.filters && (input.filters->HasFilters() || input.filters->HasMultiColumnFilters())) {
+		TryExtractOracleDynamicFilters(bind, *input.filters, input.column_indexes, state->dynamic_where_clauses);
+	}
+
+	const idx_t effective_array = OracleEffectiveArraySize(bind.settings);
+	if (bind.pushed_limit.IsValid()) {
+		const idx_t limit_rows = bind.pushed_limit.GetIndex();
+		state->fetch_size = MinValue<idx_t>(effective_array, MaxValue<idx_t>(1, limit_rows));
 	} else {
-		bool is_identity = (state->active_bind_cols.size() == bind.original_names.size());
-		if (is_identity) {
-			for (idx_t i = 0; i < state->active_bind_cols.size(); i++) {
-				if (state->active_bind_cols[i] != i) {
-					is_identity = false;
-					break;
-				}
-			}
-		}
-		if (is_identity && bind.pushdown_clauses.empty()) {
-			query_to_run = bind.base_query;
-		} else if (state->active_bind_cols.empty()) {
-			query_to_run = "SELECT 1 FROM (\n" + bind.base_query + "\n)" + where_sql;
-		} else {
-			vector<string> select_items;
-			select_items.reserve(state->active_bind_cols.size());
-			for (auto bind_col_idx : state->active_bind_cols) {
-				select_items.push_back(KeywordHelper::WriteQuotedAndEscaped(bind.original_names[bind_col_idx], '"'));
-			}
-			query_to_run =
-			    "SELECT " + StringUtil::Join(select_items, ", ") + " FROM (\n" + bind.base_query + "\n)" + where_sql;
-		}
+		state->fetch_size = MaxValue<idx_t>(1, effective_array);
 	}
-	state->executed_query = query_to_run;
+	state->prefetch_rows = OracleEffectivePrefetchRows(bind.settings);
 
-	state->conn_handle =
-	    OracleConnectionManager::Instance().Acquire(bind.connection_string, bind.wallet_path, bind.settings);
-	auto ctx = state->conn_handle->Get();
-	state->err = ctx->errhp;
-
-	if (bind.settings.debug_show_queries || OracleDebugEnabled()) {
-		fprintf(stderr, "[oracle] InitGlobal: preparing query: %s\n", state->executed_query.c_str());
-	}
-
-	OracleDebugRecordSettings(bind.settings);
-	state->stmt = PrepareOCIStatement(ctx->svchp, ctx->errhp, state->executed_query, "Failed to prepare OCI statement");
-	ApplyScanStatementAttributes(state->stmt.get(), ctx->errhp, bind.settings);
-
-	state->fetch_size = OracleEffectiveArraySize(bind.settings);
+	InitializeFallbackFilterExpression(input, *state);
 	if (state->active_bind_cols.empty()) {
-		state->buffers.resize(1);
-		state->defines.assign(1, nullptr);
-		state->indicators.resize(1);
-		state->return_lens.resize(1);
-
-		ub4 dummy_size = 16;
-		state->indicators[0].resize(state->fetch_size);
-		state->return_lens[0].resize(state->fetch_size);
-		state->buffers[0].resize(static_cast<size_t>(dummy_size) * static_cast<size_t>(state->fetch_size));
-
-		CheckOCIError(OCIDefineByPos(state->stmt.get(), &state->defines[0], state->err, 1, state->buffers[0].data(),
-		                             static_cast<sb4>(dummy_size), SQLT_CHR, state->indicators[0].data(),
-		                             state->return_lens[0].data(), nullptr, OCI_DEFAULT),
-		              state->err, "Failed to define OCI dummy column");
-		CheckOCIError(OCIDefineArrayOfStruct(state->defines[0], state->err, dummy_size, sizeof(sb2), sizeof(ub2), 0),
-		              state->err, "Failed to set OCI array of struct");
+		state->define_plans.push_back({SQLT_INT, static_cast<ub4>(sizeof(int64_t)), 0, SQLCS_IMPLICIT});
 	} else {
-		idx_t active_count = state->active_bind_cols.size();
-		state->buffers.resize(active_count);
-		state->defines.assign(active_count, nullptr);
-		state->indicators.resize(active_count);
-		state->return_lens.resize(active_count);
+		const idx_t active_count = state->active_bind_cols.size();
+		state->define_plans.reserve(active_count);
 		state->active_col_names.resize(active_count);
 		state->active_oracle_types.resize(active_count);
 
 		for (idx_t active_idx = 0; active_idx < active_count; active_idx++) {
-			idx_t bind_col_idx = state->active_bind_cols[active_idx];
+			const idx_t bind_col_idx = state->active_bind_cols[active_idx];
 			state->active_col_names[active_idx] = bind_col_idx < bind.column_names.size()
 			                                          ? bind.column_names[bind_col_idx]
 			                                          : ("#" + std::to_string(bind_col_idx));
@@ -598,127 +1523,137 @@ unique_ptr<GlobalTableFunctionState> OracleInitGlobal(ClientContext &, TableFunc
 			               ? StringUtil::Format("OCI type %u", static_cast<unsigned>(bind.oci_types[bind_col_idx]))
 			               : "unknown OCI type");
 
-			ub4 size = (bind_col_idx < bind.oci_sizes.size() && bind.oci_sizes[bind_col_idx] > 0)
-			               ? MinValue<ub4>(bind.oci_sizes[bind_col_idx], NumericLimits<ub2>::Maximum())
-			               : 4000;
-
-			state->indicators[active_idx].resize(state->fetch_size);
-			state->return_lens[active_idx].resize(state->fetch_size);
-
-			ub2 type = SQLT_CHR;
-			if (bind_col_idx < bind.original_types.size() &&
-			    bind.original_types[bind_col_idx].id() == LogicalTypeId::BLOB) {
-				type = SQLT_BIN;
-			}
-			state->buffers[active_idx].resize(static_cast<size_t>(size) * static_cast<size_t>(state->fetch_size));
-
-			CheckOCIError(OCIDefineByPos(state->stmt.get(), &state->defines[active_idx], state->err, active_idx + 1,
-			                             state->buffers[active_idx].data(), static_cast<sb4>(size), type,
-			                             state->indicators[active_idx].data(), state->return_lens[active_idx].data(),
-			                             nullptr, OCI_DEFAULT),
-			              state->err, "Failed to define OCI column");
-
-			if (type == SQLT_CHR && bind_col_idx < bind.charset_forms.size() &&
-			    bind.charset_forms[bind_col_idx] == SQLCS_NCHAR) {
-				ApplyNCharDefineAttributes(state->defines[active_idx], state->err);
-			}
-
-			CheckOCIError(
-			    OCIDefineArrayOfStruct(state->defines[active_idx], state->err, size, sizeof(sb2), sizeof(ub2), 0),
-			    state->err, "Failed to set OCI array of struct");
+			const LogicalType &target_type =
+			    bind_col_idx < bind.original_types.size() ? bind.original_types[bind_col_idx] : LogicalType::VARCHAR;
+			const ub2 oracle_oci_type = bind_col_idx < bind.oci_types.size() ? bind.oci_types[bind_col_idx] : 0;
+			const ub4 fallback_size = (bind_col_idx < bind.oci_sizes.size() && bind.oci_sizes[bind_col_idx] > 0)
+			                              ? MinValue<ub4>(bind.oci_sizes[bind_col_idx], NumericLimits<ub2>::Maximum())
+			                              : 4000;
+			const ub1 charset_form =
+			    bind_col_idx < bind.charset_forms.size() ? bind.charset_forms[bind_col_idx] : SQLCS_IMPLICIT;
+			state->define_plans.push_back(ChooseScanDefinePlan(
+			    target_type, oracle_oci_type, state->active_oracle_types[active_idx], fallback_size, charset_form));
 		}
 	}
 
-	idx_t scan_buffer_bytes = 0;
-	for (auto &buffer : state->buffers) {
-		scan_buffer_bytes += buffer.size();
+	OracleDebugRecordSettings(bind.settings);
+
+	auto splits = TryPlanParallelSplits(bind);
+	if (splits.size() >= 2) {
+		const idx_t max_workers =
+		    MinValue<idx_t>(OracleEffectiveConnectionLimit(bind.settings), PARALLEL_SCAN_MAX_WORKERS);
+		state->parallel_splits = std::move(splits);
+		state->max_threads = MinValue<idx_t>(max_workers, state->parallel_splits.size());
+		if (OracleDebugEnabled()) {
+			fprintf(stderr, "[oracle] InitGlobal: planned %zu parallel splits (max_threads=%zu)\n",
+			        state->parallel_splits.size(), static_cast<size_t>(state->max_threads));
+		}
+		return state;
 	}
-	OracleDebugRecordScanBufferBytes(scan_buffer_bytes);
+
+	state->max_threads = 1;
+	if (state->fallback_filter_expr) {
+		state->fallback_filter_executor = make_uniq<ExpressionExecutor>(context, *state->fallback_filter_expr);
+		state->fallback_filter_sel.Initialize(STANDARD_VECTOR_SIZE);
+	}
+	const auto executed_query = BuildOracleScanQuery(bind, state->active_bind_cols, state->dynamic_where_clauses);
+	state->single_stream = make_uniq<OracleScanStreamState>();
+	PrepareScanStream(*state->single_stream, bind, *state, executed_query, /*reuse_existing_connection=*/false);
 	return state;
+}
+
+unique_ptr<LocalTableFunctionState> OracleInitLocal(ExecutionContext &context, TableFunctionInitInput &,
+                                                    GlobalTableFunctionState *global_state) {
+	auto lstate = make_uniq<OracleScanLocalState>();
+	if (!global_state) {
+		return lstate;
+	}
+	const auto &gstate = global_state->Cast<OracleScanState>();
+	if (gstate.IsParallel() && gstate.fallback_filter_expr) {
+		lstate->fallback_filter_expr = gstate.fallback_filter_expr->Copy();
+		lstate->fallback_filter_executor = make_uniq<ExpressionExecutor>(context.client, *lstate->fallback_filter_expr);
+		lstate->fallback_filter_sel.Initialize(STANDARD_VECTOR_SIZE);
+	}
+	return lstate;
 }
 
 void OracleQueryFunction(ClientContext &context, TableFunctionInput &data, DataChunk &output) {
 	auto &bind_data = data.bind_data->Cast<OracleBindData>();
 	auto &gstate = data.global_state->Cast<OracleScanState>();
 
-	if (gstate.finished) {
-		output.SetChildCardinality(0);
-		return;
-	}
-
-	auto ctx = gstate.conn_handle->Get();
-	sword status;
-
-	if (!gstate.executed) {
-		const auto &sql_to_execute = gstate.executed_query.empty() ? bind_data.query : gstate.executed_query;
-		if (bind_data.settings.debug_show_queries || OracleDebugEnabled()) {
-			fprintf(stderr, "[oracle] executing SQL (once): %s\n", sql_to_execute.c_str());
+	if (!gstate.IsParallel()) {
+		if (!gstate.single_stream || gstate.single_stream->finished) {
+			output.SetChildCardinality(0);
+			return;
 		}
-		OracleDebugRecordQuery(sql_to_execute);
-		status = OCIStmtExecute(ctx->svchp, gstate.stmt.get(), ctx->errhp, 0, 0, nullptr, nullptr, OCI_DEFAULT);
-		CheckOCIError(status, ctx->errhp, "Failed to execute OCI statement (open cursor)");
-		gstate.executed = true;
-	}
-
-	ub4 rows_fetched = 0;
-	status = OCIStmtFetch2(gstate.stmt.get(), ctx->errhp, static_cast<ub4>(gstate.fetch_size), OCI_FETCH_NEXT, 0,
-	                       OCI_DEFAULT);
-	if (status != OCI_SUCCESS && status != OCI_SUCCESS_WITH_INFO && status != OCI_NO_DATA) {
-		CheckOCIError(status, ctx->errhp, "Failed to fetch OCI data");
-	}
-	CheckOCIError(
-	    OCIAttrGet(gstate.stmt.get(), OCI_HTYPE_STMT, &rows_fetched, nullptr, OCI_ATTR_ROWS_FETCHED, ctx->errhp),
-	    ctx->errhp, "Failed to get rows fetched");
-	OracleDebugRecordFetch(rows_fetched);
-	if (OracleDebugEnabled()) {
-		fprintf(stderr, "[oracle] fetch status=%d rows=%u\n", status, static_cast<uint32_t>(rows_fetched));
-	}
-
-	for (idx_t active_idx = 0; active_idx < gstate.active_bind_cols.size(); active_idx++) {
-		const auto &inds = gstate.indicators[active_idx];
-		for (idx_t r = 0; r < rows_fetched; r++) {
-			sb2 ind = inds[r];
-			if (ind == -2 || ind > 0) {
-				const auto &col_name = gstate.active_col_names[active_idx];
-				throw IOException("Oracle value for column \"%s\" exceeds the bounded fetch buffer", col_name.c_str());
+		while (true) {
+			FetchNextChunkFromStream(context, bind_data, gstate, *gstate.single_stream, output);
+			if (output.size() == 0) {
+				if (gstate.single_stream->finished) {
+					output.SetChildCardinality(0);
+					return;
+				}
+				output.Reset();
+				continue;
 			}
+			if (!gstate.fallback_filter_executor) {
+				return;
+			}
+			const idx_t selected_count =
+			    gstate.fallback_filter_executor->SelectExpression(output, gstate.fallback_filter_sel);
+			if (selected_count > 0) {
+				output.Slice(gstate.fallback_filter_sel, selected_count);
+				return;
+			}
+			if (gstate.single_stream->finished) {
+				output.SetChildCardinality(0);
+				return;
+			}
+			output.Reset();
 		}
 	}
-	if (status == OCI_SUCCESS_WITH_INFO && OCIErrorCodeMatches(ctx->errhp, 1406)) {
-		throw IOException("Oracle fetch returned diagnostic information; a value may exceed the bounded fetch buffer");
-	}
 
-	if (status == OCI_NO_DATA && rows_fetched == 0) {
-		gstate.finished = true;
-		output.SetChildCardinality(0);
-		return;
+	if (!data.local_state) {
+		throw InternalException("Oracle parallel scan requires OracleScanLocalState");
 	}
+	auto &lstate = data.local_state->Cast<OracleScanLocalState>();
 
-	const auto &output_types = output.GetTypes();
-	for (idx_t col_idx = 0; col_idx < output.ColumnCount(); col_idx++) {
-		if (col_idx >= gstate.output_to_active_idx.size()) {
+	while (true) {
+		if (!lstate.stream || lstate.stream->finished) {
+			const idx_t split_idx = gstate.next_split_idx.fetch_add(1, std::memory_order_acq_rel);
+			if (split_idx >= gstate.parallel_splits.size()) {
+				lstate.stream.reset();
+				output.SetChildCardinality(0);
+				return;
+			}
+			if (!lstate.stream) {
+				lstate.stream = make_uniq<OracleScanStreamState>();
+			}
+			const auto &split = gstate.parallel_splits[split_idx];
+			vector<string> split_where = gstate.dynamic_where_clauses;
+			if (!split.extra_where.empty()) {
+				split_where.push_back(split.extra_where);
+			}
+			const auto split_sql =
+			    BuildOracleScanQuery(bind_data, gstate.active_bind_cols, split_where, split.from_sql);
+			PrepareScanStream(*lstate.stream, bind_data, gstate, split_sql, /*reuse_existing_connection=*/true);
+		}
+
+		FetchNextChunkFromStream(context, bind_data, gstate, *lstate.stream, output);
+		if (output.size() == 0) {
+			output.Reset();
 			continue;
 		}
-		idx_t active_idx = gstate.output_to_active_idx[col_idx];
-		if (active_idx == DConstants::INVALID_INDEX || active_idx >= gstate.indicators.size()) {
-			continue;
+		if (!lstate.fallback_filter_executor) {
+			return;
 		}
-
-		auto &output_vector = output.data[col_idx];
-		const auto &target_type = output_types[col_idx];
-		const auto &inds = gstate.indicators[active_idx];
-		const auto &lens = gstate.return_lens[active_idx];
-		const char *col_buf = gstate.buffers[active_idx].data();
-		ub4 element_size = static_cast<ub4>(gstate.buffers[active_idx].size() / gstate.fetch_size);
-		const auto &column_name = gstate.active_col_names[active_idx];
-		const auto &oracle_type = gstate.active_oracle_types[active_idx];
-
-		PopulateOracleOutputColumn(context, output_vector, rows_fetched, col_buf, element_size, inds, lens, target_type,
-		                           column_name, oracle_type);
-	}
-	output.SetChildCardinality(rows_fetched);
-	if (status == OCI_NO_DATA) {
-		gstate.finished = true;
+		const idx_t selected_count =
+		    lstate.fallback_filter_executor->SelectExpression(output, lstate.fallback_filter_sel);
+		if (selected_count > 0) {
+			output.Slice(lstate.fallback_filter_sel, selected_count);
+			return;
+		}
+		output.Reset();
 	}
 }
 

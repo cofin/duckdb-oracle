@@ -84,9 +84,11 @@ void OracleExecuteFunction(DataChunk &args, ExpressionState &state, Vector &resu
 			throw InvalidInputException("oracle_execute does not support SELECT statements; use oracle_query instead");
 		}
 
+		conn_handle->MarkTransactionDirty();
 		sword status =
 		    OCIStmtExecute(ctx->svchp, stmthp.get(), ctx->errhp, 1, 0, nullptr, nullptr, OCI_COMMIT_ON_SUCCESS);
 		CheckOCIError(status, ctx->errhp, "Failed to execute OCI statement");
+		conn_handle->ClearTransactionDirty();
 
 		ub8 row_count = 0;
 		CheckOCIError(OCIAttrGet(stmthp.get(), OCI_HTYPE_STMT, &row_count, nullptr, OCI_ATTR_UB8_ROW_COUNT, ctx->errhp),
@@ -203,8 +205,11 @@ void RegisterOracleFunctions(ExtensionLoader &loader) {
 
 	auto oracle_scan_func =
 	    TableFunction("oracle_scan", {LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::VARCHAR},
-	                  OracleQueryFunction, OracleScanBind, OracleInitGlobal, nullptr);
-	oracle_scan_func.filter_pushdown = false;
+	                  OracleQueryFunction, OracleScanBind, OracleInitGlobal, OracleInitLocal);
+	oracle_scan_func.filter_pushdown = true;
+	oracle_scan_func.filter_prune = false;
+	oracle_scan_func.supports_pushdown_type = OracleSupportsPushdownType;
+	oracle_scan_func.global_initialization = TableFunctionInitialization::INITIALIZE_ON_EXECUTE;
 	oracle_scan_func.pushdown_complex_filter = OraclePushdownComplexFilter;
 	oracle_scan_func.projection_pushdown = true;
 	oracle_scan_func.get_bind_info = OracleGetBindInfo;
@@ -239,6 +244,7 @@ void RegisterOracleFunctions(ExtensionLoader &loader) {
 	auto debug_counter_func = ScalarFunction("oracle_debug_counter", {LogicalType::VARCHAR}, LogicalType::UBIGINT,
 	                                         OracleDebugCounterFunction);
 	debug_counter_func.SetVolatile();
+	debug_counter_func.SetFallible();
 	loader.RegisterFunction(debug_counter_func);
 
 	auto debug_last_query_func =

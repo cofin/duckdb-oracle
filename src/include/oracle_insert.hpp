@@ -9,7 +9,8 @@ class PhysicalOracleInsert : public PhysicalOperator {
 public:
 	PhysicalOracleInsert(PhysicalPlan &physical_plan, vector<LogicalType> types, string schema_name, string table_name,
 	                     string connection_string, string wallet_path, OracleSettings settings,
-	                     vector<string> column_names, vector<LogicalType> column_types, idx_t estimated_cardinality);
+	                     vector<string> column_names, vector<LogicalType> column_types, idx_t estimated_cardinality,
+	                     vector<OracleColumnMetadata> cached_column_metadata = {});
 
 	// Sink interface
 	unique_ptr<GlobalSinkState> GetGlobalSinkState(ClientContext &context) const override;
@@ -41,6 +42,7 @@ private:
 	OracleSettings settings;
 	vector<string> column_names;
 	vector<LogicalType> column_types;
+	vector<OracleColumnMetadata> cached_column_metadata;
 };
 
 } // namespace duckdb

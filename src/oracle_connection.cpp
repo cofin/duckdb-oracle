@@ -8,7 +8,7 @@ namespace duckdb {
 
 namespace {
 
-constexpr ub4 METADATA_FETCH_ROWS = 64;
+constexpr ub4 METADATA_FETCH_ROWS = 256;
 
 ub4 ComputeMetadataBufferSize(ub2 data_type, ub2 data_size, ub2 char_len) {
 	switch (data_type) {

@@ -7,6 +7,8 @@
 #include <limits>
 #include <memory>
 #include <string>
+#include <utility>
+#include <vector>
 
 namespace duckdb {
 
@@ -149,6 +151,79 @@ inline OCIStmtPtr PrepareOCIStatement(OCISvcCtx *svchp, OCIError *errhp, const s
 	              errhp, msg);
 	return OCIStmtPtr(stmt, OCIStmtReleaseDeleter {errhp, release_mode});
 }
+
+class OCIDateTimeArray {
+public:
+	OCIDateTimeArray() = default;
+	OCIDateTimeArray(OCIEnv *envhp, OCIError *errhp, ub4 descriptor_type, idx_t count) {
+		Allocate(envhp, errhp, descriptor_type, count);
+	}
+	OCIDateTimeArray(const OCIDateTimeArray &) = delete;
+	OCIDateTimeArray &operator=(const OCIDateTimeArray &) = delete;
+	OCIDateTimeArray(OCIDateTimeArray &&other) noexcept
+	    : descriptors(std::move(other.descriptors)), dtype(other.dtype) {
+		other.descriptors.clear();
+		other.dtype = 0;
+	}
+	OCIDateTimeArray &operator=(OCIDateTimeArray &&other) noexcept {
+		if (this != &other) {
+			Reset();
+			descriptors = std::move(other.descriptors);
+			dtype = other.dtype;
+			other.descriptors.clear();
+			other.dtype = 0;
+		}
+		return *this;
+	}
+	~OCIDateTimeArray() noexcept {
+		Reset();
+	}
+
+	void Allocate(OCIEnv *envhp, OCIError *errhp, ub4 descriptor_type, idx_t count) {
+		Reset();
+		if (count == 0) {
+			return;
+		}
+		if (count > static_cast<idx_t>(std::numeric_limits<ub4>::max())) {
+			throw IOException("OCI datetime descriptor array count exceeds maximum OCI array size");
+		}
+		dtype = descriptor_type;
+		descriptors.assign(count, nullptr);
+		auto status = OCIArrayDescriptorAlloc(envhp, reinterpret_cast<dvoid **>(descriptors.data()), dtype,
+		                                      static_cast<ub4>(count), 0, nullptr);
+		if (status != OCI_SUCCESS && status != OCI_SUCCESS_WITH_INFO) {
+			descriptors.clear();
+			dtype = 0;
+			CheckOCIError(status, errhp, "Failed to allocate OCI datetime descriptor array");
+		}
+	}
+	void Reset() noexcept {
+		if (!descriptors.empty() && descriptors[0] != nullptr) {
+			(void)OCIArrayDescriptorFree(reinterpret_cast<dvoid **>(descriptors.data()), dtype);
+		}
+		descriptors.clear();
+		dtype = 0;
+	}
+	OCIDateTime **Data() noexcept {
+		return descriptors.data();
+	}
+	const OCIDateTime *const *Data() const noexcept {
+		return descriptors.data();
+	}
+	OCIDateTime *operator[](idx_t index) const noexcept {
+		return descriptors[index];
+	}
+	idx_t Size() const noexcept {
+		return descriptors.size();
+	}
+	bool Empty() const noexcept {
+		return descriptors.empty();
+	}
+
+private:
+	std::vector<OCIDateTime *> descriptors;
+	ub4 dtype = 0;
+};
 
 inline bool HasDuplicateColumnNames(const vector<string> &names) {
 	if (names.size() < 2) {
