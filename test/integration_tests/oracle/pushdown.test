@@ -1531,6 +1531,68 @@ ORDER BY p.id;
 ----
 2	beta	200.25
 
+# Volatile LogicalProjection above Oracle scan must not push OFFSET below nextval()
+statement ok
+CREATE TEMP SEQUENCE pushdown_volatile_seq START 1;
+
+query I
+SELECT nextval('pushdown_volatile_seq') AS seq_val
+FROM ora_pushdown_on.duckdb_test.pushdown_opt_probe
+LIMIT 2 OFFSET 3;
+----
+4
+5
+
+statement ok
+DROP SEQUENCE pushdown_volatile_seq;
+
+# NVARCHAR2 ordering parity (UTF-8 U+FF21 < U+1F600 vs AL16UTF16 surrogate order): MIN/MAX and TopN stay local
+statement ok
+SELECT oracle_execute(oracle_pushdown_conn(), '
+    BEGIN
+        EXECUTE IMMEDIATE ''DROP TABLE pushdown_nchar_order'';
+    EXCEPTION
+        WHEN OTHERS THEN
+            IF SQLCODE <> -942 THEN
+                RAISE;
+            END IF;
+    END;
+')
+
+statement ok
+SELECT oracle_execute(oracle_pushdown_conn(), '
+    CREATE TABLE pushdown_nchar_order (
+        id NUMBER(10,0),
+        n_val NVARCHAR2(32)
+    )
+')
+
+statement ok
+SELECT oracle_execute(oracle_pushdown_conn(), 'INSERT INTO pushdown_nchar_order VALUES (1, UNISTR(''\D83D\DE00''))')
+
+statement ok
+SELECT oracle_execute(oracle_pushdown_conn(), 'INSERT INTO pushdown_nchar_order VALUES (2, UNISTR(''\FF21''))')
+
+statement ok
+SELECT oracle_clear_cache();
+
+query II
+SELECT unicode(MIN(n_val)), unicode(MAX(n_val))
+FROM ora_pushdown_on.duckdb_test.pushdown_nchar_order;
+----
+65313	128512
+
+query II
+SELECT id::INTEGER, unicode(n_val)
+FROM ora_pushdown_on.duckdb_test.pushdown_nchar_order
+ORDER BY n_val ASC
+LIMIT 1;
+----
+2	65313
+
+statement ok
+SELECT oracle_execute(oracle_pushdown_conn(), 'DROP TABLE pushdown_nchar_order')
+
 statement ok
 DROP TABLE probe_keys;
 

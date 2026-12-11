@@ -32,7 +32,6 @@ struct OracleWriteColumnPlan {
 	ub2 bind_type = SQLT_CHR;
 	ub4 datetime_dtype = 0;
 	ub1 charset_form = SQLCS_IMPLICIT;
-	bool is_vector = false;
 	bool vector_is_float64 = false;
 	idx_t vector_expected_dim = 0;
 	bool vector_unsupported_format = false;
@@ -60,7 +59,6 @@ struct OracleWriteBindData {
 };
 
 struct OracleFormattedColumn {
-	OracleWriteColumnKind kind = OracleWriteColumnKind::GENERIC_TEXT;
 	vector<sb2> indicators;
 	vector<int64_t> int_values;
 	vector<double> double_values;
@@ -84,7 +82,6 @@ struct OracleWriteColumnBuffer {
 	OCIDateTimeArray datetime_values;
 	std::vector<sb2> indicators;
 	std::vector<ub2> lengths;
-	OCIBind *bind_handle = nullptr;
 	size_t element_size = 0;
 	bool needs_rebind = true;
 };
@@ -103,6 +100,8 @@ public:
 	void SinkFormatted(const OracleWriteBindData &bind_data, const OracleWriteLocalState &lstate);
 	void FinalizeAndCommit();
 	void RollbackUncommitted() noexcept;
+
+private:
 	bool ShouldCommit() const {
 		return has_uncommitted_work && !committed && !aborted;
 	}
@@ -113,8 +112,6 @@ public:
 		has_uncommitted_work = false;
 		committed = true;
 	}
-
-private:
 	void EnsureBufferSetInitialized(idx_t buf_idx, const OracleWriteBindData &bind_data);
 	void EnsureColumnCapacity(OracleWriteColumnBuffer &col_buf, const OracleWriteColumnPlan &plan, size_t required_size,
 	                          idx_t staged_rows);
@@ -133,10 +130,10 @@ private:
 	OCIHandlePtr<OCIError> worker_errhp;
 	std::array<OracleWriteBufferSet, 2> buffer_sets;
 	OCIStmtPtr stmthp;
+	std::vector<OCIBind *> bind_handles;
 
 	vector<OracleWriteColumnPlan> active_plans;
 
-	std::mutex sink_lock;
 	bool has_uncommitted_work = false;
 	bool committed = false;
 	bool aborted = false;
@@ -153,7 +150,6 @@ private:
 	bool worker_busy = false;
 	bool worker_stop = false;
 	idx_t worker_pending_rows = 0;
-	ub4 worker_pending_mode = OCI_DEFAULT;
 	std::exception_ptr worker_exception;
 };
 
@@ -168,7 +164,5 @@ void OracleWritePrepareChunk(ClientContext &context, const OracleWriteBindData &
 
 void OracleWriteSinkFormatted(ExecutionContext &context, OracleWriteBindData &bind_data, OracleWriteGlobalState &gstate,
                               OracleWriteLocalState &lstate);
-
-void OracleWriteFinalize(OracleWriteGlobalState &gstate);
 
 } // namespace duckdb

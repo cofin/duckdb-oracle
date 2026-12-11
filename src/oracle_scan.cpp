@@ -21,12 +21,128 @@
 #include "duckdb/planner/expression_iterator.hpp"
 #include "duckdb/planner/filter/expression_filter.hpp"
 #include <algorithm>
+#include <array>
+#include <atomic>
+#include <condition_variable>
 #include <cstdio>
 #include <exception>
+#include <mutex>
+#include <thread>
 
 namespace duckdb {
 
 namespace {
+
+struct OracleParallelSplit {
+	string from_sql;
+	string extra_where;
+};
+
+struct OracleScanDefinePlan {
+	ub2 define_type = SQLT_CHR;
+	ub4 element_size = 0;
+	ub4 datetime_dtype = 0;
+	ub1 charset_form = SQLCS_IMPLICIT;
+};
+
+struct OracleScanBufferSlot {
+	vector<vector<char>> buffers;
+	vector<OCIDateTimeArray> datetime_arrays;
+	vector<vector<sb2>> indicators;
+	vector<vector<ub2>> return_lens;
+	sword fetch_status = OCI_SUCCESS;
+	ub4 rows_fetched = 0;
+	bool truncation_ora1406 = false;
+	bool has_error = false;
+	string error_message;
+	bool allocated = false;
+};
+
+struct OracleScanStreamState {
+	OracleScanStreamState() = default;
+	~OracleScanStreamState();
+
+	void AllocateBufferSlot(idx_t slot_idx);
+	void BindSlotDefines(idx_t slot_idx);
+	void StartPrefetchForSlot(idx_t slot_idx);
+	void WaitForPrefetch();
+	void StopPrefetchThread() noexcept;
+
+	// RAII destruction order (members destroy bottom-to-top):
+	// prefetch_thread joins in ~OracleScanStreamState() first, then stmt releases,
+	// then slots destroy OCIDateTimeArrays, then worker_err frees, then conn_handle releases last.
+	std::shared_ptr<OracleConnectionHandle> conn_handle;
+	OCIHandlePtr<OCIError> worker_err;
+	std::array<OracleScanBufferSlot, 2> slots;
+	OCIStmtPtr stmt;
+	OCIError *err = nullptr;
+	vector<OCIDefine *> defines;
+	vector<OracleScanDefinePlan> define_plans;
+	string executed_query;
+	idx_t fetch_size = STANDARD_VECTOR_SIZE;
+	idx_t full_batches = 0;
+	bool executed = false;
+	bool finished = false;
+	bool prefetch_pending = false;
+
+	std::mutex prefetch_mutex;
+	std::condition_variable prefetch_cv;
+	std::thread prefetch_thread;
+	bool prefetch_worker_started = false;
+	bool prefetch_in_flight = false;
+	bool prefetch_stop = false;
+	idx_t prefetch_target_slot = 1;
+};
+
+struct OracleScanState : public GlobalTableFunctionState {
+	OracleScanState() = default;
+	~OracleScanState() override = default;
+
+	bool IsParallel() const noexcept {
+		return max_threads > 1 && !parallel_splits.empty();
+	}
+
+	idx_t MaxThreads() const override {
+		return max_threads;
+	}
+
+	// Shared read-only scan layout across single and parallel streams
+	vector<OracleScanDefinePlan> define_plans;
+	vector<idx_t> active_bind_cols;
+	vector<idx_t> output_to_active_idx;
+	vector<string> active_col_names;
+	vector<string> active_oracle_types;
+	vector<string> dynamic_where_clauses;
+	idx_t fetch_size = STANDARD_VECTOR_SIZE;
+
+	// Fallback static filter expression (template for parallel workers; owned by
+	// single-stream executor when max_threads == 1). Declare fallback_filter_expr
+	// before fallback_filter_executor so the expression outlives its executor.
+	unique_ptr<Expression> fallback_filter_expr;
+	unique_ptr<ExpressionExecutor> fallback_filter_executor;
+	SelectionVector fallback_filter_sel;
+
+	// Single-stream execution state (non-null ONLY when max_threads == 1)
+	unique_ptr<OracleScanStreamState> single_stream;
+
+	// Parallel coordination state
+	vector<OracleParallelSplit> parallel_splits;
+	std::atomic<idx_t> next_split_idx {0};
+	idx_t max_threads = 1;
+};
+
+struct OracleScanLocalState : public LocalTableFunctionState {
+	OracleScanLocalState() = default;
+	~OracleScanLocalState() override = default;
+
+	// RAII destruction order: fallback_filter_executor destroys before
+	// fallback_filter_expr; stream destroys last (joining its prefetch thread
+	// before releasing stmt, slots, worker_err, and pooled conn_handle).
+	unique_ptr<OracleScanStreamState> stream;
+	unique_ptr<Expression> fallback_filter_expr;
+	unique_ptr<ExpressionExecutor> fallback_filter_executor;
+	SelectionVector fallback_filter_sel;
+};
 
 string TryGetParamStringAttr(OCIParam *param, OCIError *errhp, ub4 attr) {
 	OraText *text = nullptr;
@@ -141,21 +257,6 @@ void ApplyScanStatementAttributes(OCIStmt *stmt, OCIError *errhp, const OracleSe
 	              "Failed to set OCI prefetch memory");
 }
 
-void StripOptionalAndCollectStatic(unique_ptr<Expression> expr, vector<unique_ptr<Expression>> &out) {
-	if (!expr || ExpressionFilter::IsOptionalExpression(*expr)) {
-		return;
-	}
-	if (expr->GetExpressionClass() == ExpressionClass::BOUND_CONJUNCTION &&
-	    expr->GetExpressionType() == ExpressionType::CONJUNCTION_AND) {
-		auto &conj = expr->Cast<BoundConjunctionExpression>();
-		for (auto &child : conj.GetChildrenMutable()) {
-			StripOptionalAndCollectStatic(std::move(child), out);
-		}
-		return;
-	}
-	out.push_back(std::move(expr));
-}
-
 void InitializeFallbackFilterExpression(const TableFunctionInitInput &input, OracleScanState &state) {
 	if (!input.op || input.op->type != PhysicalOperatorType::TABLE_SCAN) {
 		return;
@@ -177,7 +278,9 @@ void InitializeFallbackFilterExpression(const TableFunctionInitInput &input, Ora
 		}
 		const BoundReferenceExpression col_ref(scan.types[output_col_idx], output_col_idx);
 		auto expr = entry.Filter().ToExpression(col_ref);
-		StripOptionalAndCollectStatic(std::move(expr), static_filter_exprs);
+		if (expr) {
+			StripOptionalAndCollectStaticExpressions(*expr, static_filter_exprs);
+		}
 	}
 
 	for (const auto &mc_filter : scan.table_filters->GetMultiColumnFilters()) {
@@ -207,7 +310,7 @@ void InitializeFallbackFilterExpression(const TableFunctionInitInput &input, Ora
 			}
 		});
 		if (valid_remap) {
-			StripOptionalAndCollectStatic(std::move(expr_copy), static_filter_exprs);
+			StripOptionalAndCollectStaticExpressions(*expr_copy, static_filter_exprs);
 		}
 	}
 
@@ -267,21 +370,6 @@ OracleScanDefinePlan ChooseScanDefinePlan(const LogicalType &target_type, ub2 or
 	default:
 		return {SQLT_CHR, fallback_size, 0, charset_form};
 	}
-}
-
-string FormatOCIErrorMessage(sword status, OCIError *errhp, const string &msg) {
-	if (status == OCI_INVALID_HANDLE || !errhp) {
-		return StringUtil::Format("%s: Invalid OCI handle (status=%d)", msg, static_cast<int>(status));
-	}
-	text errbuf[512] = {0};
-	sb4 errcode = 0;
-	const sword get_rc = OCIErrorGet(reinterpret_cast<dvoid *>(errhp), static_cast<ub4>(1), nullptr, &errcode, errbuf,
-	                                 static_cast<ub4>(sizeof(errbuf)), OCI_HTYPE_ERROR);
-	if (get_rc != OCI_SUCCESS) {
-		return StringUtil::Format("%s: OCI call failed with status %d (OCIErrorGet returned %d)", msg,
-		                          static_cast<int>(status), static_cast<int>(get_rc));
-	}
-	return StringUtil::Format("%s: %s (Error code: %d)", msg, string(reinterpret_cast<char *>(errbuf)), errcode);
 }
 
 unique_ptr<FunctionData> OracleBindInternal(ClientContext &context, const string &connection_string,
@@ -469,27 +557,6 @@ bool IsPositiveIntegerString(const string &value) {
 	return has_nonzero;
 }
 
-bool TryParseUInt64(const string &raw, uint64_t &out) {
-	string trimmed = raw;
-	StringUtil::Trim(trimmed);
-	if (trimmed.empty()) {
-		return false;
-	}
-	uint64_t result = 0;
-	for (const char c : trimmed) {
-		if (c < '0' || c > '9') {
-			return false;
-		}
-		const uint64_t digit = static_cast<uint64_t>(c - '0');
-		if (result > (NumericLimits<uint64_t>::Maximum() - digit) / 10) {
-			return false;
-		}
-		result = result * 10 + digit;
-	}
-	out = result;
-	return true;
-}
-
 bool IsValidRowidString(const string &value) {
 	if (value.empty() || value.size() > 64) {
 		return false;
@@ -504,8 +571,164 @@ bool IsValidRowidString(const string &value) {
 	return true;
 }
 
+OracleScanStreamState::~OracleScanStreamState() {
+	StopPrefetchThread();
+}
+
+void OracleScanStreamState::AllocateBufferSlot(idx_t slot_idx) {
+	auto &slot = slots[slot_idx];
+	if (slot.allocated) {
+		return;
+	}
+	auto ctx = conn_handle->Get();
+	const idx_t col_count = define_plans.size();
+	slot.buffers.resize(col_count);
+	slot.datetime_arrays.resize(col_count);
+	slot.indicators.resize(col_count);
+	slot.return_lens.resize(col_count);
+
+	for (idx_t i = 0; i < col_count; i++) {
+		const auto &plan = define_plans[i];
+		slot.indicators[i].resize(fetch_size);
+		slot.return_lens[i].resize(fetch_size);
+		if (plan.datetime_dtype != 0) {
+			slot.datetime_arrays[i] = OCIDateTimeArray(ctx->envhp, plan.datetime_dtype, fetch_size);
+		} else {
+			slot.buffers[i].resize(static_cast<size_t>(plan.element_size) * static_cast<size_t>(fetch_size));
+		}
+	}
+	slot.allocated = true;
+}
+
+void OracleScanStreamState::BindSlotDefines(idx_t slot_idx) {
+	auto &slot = slots[slot_idx];
+	const idx_t col_count = define_plans.size();
+	for (idx_t i = 0; i < col_count; i++) {
+		const auto &plan = define_plans[i];
+		dvoid *valuep = plan.datetime_dtype != 0 ? static_cast<dvoid *>(slot.datetime_arrays[i].Data())
+		                                         : static_cast<dvoid *>(slot.buffers[i].data());
+		CheckOCIError(OCIDefineByPos(stmt.get(), &defines[i], err, static_cast<ub4>(i + 1), valuep,
+		                             static_cast<sb4>(plan.element_size), plan.define_type, slot.indicators[i].data(),
+		                             slot.return_lens[i].data(), nullptr, OCI_DEFAULT),
+		              err, "Failed to define OCI column");
+		if (plan.define_type == SQLT_CHR && plan.charset_form == SQLCS_NCHAR) {
+			ApplyNCharDefineAttributes(defines[i], err);
+		}
+		CheckOCIError(OCIDefineArrayOfStruct(defines[i], err, plan.element_size, sizeof(sb2), sizeof(ub2), 0), err,
+		              "Failed to set OCI array of struct");
+	}
+}
+
+void OracleScanStreamState::StartPrefetchForSlot(idx_t slot_idx) {
+	if (!prefetch_worker_started) {
+		if (!worker_err) {
+			auto ctx = conn_handle->Get();
+			OCIError *raw_worker_err = nullptr;
+			CheckOCIAllocStatus(
+			    OCIHandleAlloc(ctx->envhp, reinterpret_cast<dvoid **>(&raw_worker_err), OCI_HTYPE_ERROR, 0, nullptr),
+			    "Failed to allocate OCI prefetch error handle");
+			worker_err = OCIHandlePtr<OCIError>(raw_worker_err, OCIHandleFreeDeleter {OCI_HTYPE_ERROR});
+		}
+		prefetch_stop = false;
+
+		prefetch_thread = std::thread([this]() {
+			while (true) {
+				idx_t target_slot = 0;
+				{
+					std::unique_lock<std::mutex> lock(prefetch_mutex);
+					prefetch_cv.wait(lock, [this]() { return prefetch_stop || prefetch_in_flight; });
+					if (prefetch_stop) {
+						return;
+					}
+					target_slot = prefetch_target_slot;
+				}
+
+				auto &slot = slots[target_slot];
+				slot.has_error = false;
+				slot.error_message.clear();
+				slot.truncation_ora1406 = false;
+				slot.rows_fetched = 0;
+				slot.fetch_status = OCI_SUCCESS;
+
+				try {
+					const sword status = OCIStmtFetch2(stmt.get(), worker_err.get(), static_cast<ub4>(fetch_size),
+					                                   OCI_FETCH_NEXT, 0, OCI_DEFAULT);
+					slot.fetch_status = status;
+					if (status != OCI_SUCCESS && status != OCI_SUCCESS_WITH_INFO && status != OCI_NO_DATA) {
+						slot.has_error = true;
+						slot.error_message =
+						    FormatOCIErrorMessage(status, worker_err.get(), "Failed to fetch OCI data");
+					} else {
+						slot.truncation_ora1406 =
+						    (status == OCI_SUCCESS_WITH_INFO && OCIErrorCodeMatches(worker_err.get(), 1406));
+						ub4 rows_fetched = 0;
+						const sword attr_status = OCIAttrGet(stmt.get(), OCI_HTYPE_STMT, &rows_fetched, nullptr,
+						                                     OCI_ATTR_ROWS_FETCHED, worker_err.get());
+						if (attr_status != OCI_SUCCESS && attr_status != OCI_SUCCESS_WITH_INFO) {
+							slot.has_error = true;
+							slot.error_message =
+							    FormatOCIErrorMessage(attr_status, worker_err.get(), "Failed to get rows fetched");
+						} else {
+							slot.rows_fetched = rows_fetched;
+						}
+					}
+				} catch (const std::exception &ex) {
+					slot.has_error = true;
+					slot.error_message = ex.what();
+				} catch (...) {
+					slot.has_error = true;
+					slot.error_message = "Unknown error during OCI background prefetch";
+				}
+
+				{
+					std::lock_guard<std::mutex> lock(prefetch_mutex);
+					prefetch_in_flight = false;
+				}
+				prefetch_cv.notify_one();
+			}
+		});
+		prefetch_worker_started = true;
+	}
+
+	{
+		std::lock_guard<std::mutex> lock(prefetch_mutex);
+		prefetch_target_slot = slot_idx;
+		prefetch_in_flight = true;
+	}
+	prefetch_cv.notify_one();
+	prefetch_pending = true;
+}
+
+void OracleScanStreamState::WaitForPrefetch() {
+	{
+		std::unique_lock<std::mutex> lock(prefetch_mutex);
+		prefetch_cv.wait(lock, [this]() { return !prefetch_in_flight || prefetch_stop; });
+	}
+	prefetch_pending = false;
+}
+
+void OracleScanStreamState::StopPrefetchThread() noexcept {
+	if (!prefetch_worker_started && !prefetch_thread.joinable()) {
+		return;
+	}
+	try {
+		{
+			std::lock_guard<std::mutex> lock(prefetch_mutex);
+			prefetch_stop = true;
+		}
+		prefetch_cv.notify_all();
+		if (prefetch_thread.joinable()) {
+			prefetch_thread.join();
+		}
+		prefetch_worker_started = false;
+		prefetch_in_flight = false;
+		prefetch_pending = false;
+	} catch (...) {
+	}
+}
+
 void PrepareScanStream(OracleScanStreamState &stream, const OracleBindData &bind, const OracleScanState &gstate,
-                       const string &sql, bool reuse_existing_connection) {
+                       const string &sql, bool reuse_existing_connection, ub4 release_mode = OCI_DEFAULT) {
 	stream.StopPrefetchThread();
 	stream.stmt.reset();
 	stream.define_plans = gstate.define_plans;
@@ -546,7 +769,8 @@ void PrepareScanStream(OracleScanStreamState &stream, const OracleBindData &bind
 		fprintf(stderr, "[oracle] PrepareScanStream: preparing query: %s\n", stream.executed_query.c_str());
 	}
 
-	stream.stmt = PrepareOCIStatement(ctx->svchp, ctx->errhp, stream.executed_query, "Failed to prepare OCI statement");
+	stream.stmt = PrepareOCIStatement(ctx->svchp, ctx->errhp, stream.executed_query, "Failed to prepare OCI statement",
+	                                  release_mode);
 	ApplyScanStatementAttributes(stream.stmt.get(), ctx->errhp, bind.settings, bind.pushed_limit);
 	stream.AllocateBufferSlot(0);
 	stream.BindSlotDefines(0);
@@ -754,14 +978,6 @@ vector<OracleParallelSplit> TryPlanParallelSplits(const OracleBindData &bind) {
 	const idx_t max_workers = MinValue<idx_t>(conn_limit, PARALLEL_SCAN_MAX_WORKERS);
 
 	try {
-		OraclePartitionMetadata part_meta;
-		if (bind.catalog_state) {
-			part_meta = bind.catalog_state->LoadPartitionMetadata(bind.schema_name, bind.table_name);
-		}
-		if (part_meta.is_partitioned && part_meta.partition_names.size() < 2) {
-			return {};
-		}
-
 		OracleConnection plan_conn;
 		plan_conn.Connect(bind.connection_string, bind.wallet_path, bind.settings);
 
@@ -792,8 +1008,17 @@ vector<OracleParallelSplit> TryPlanParallelSplits(const OracleBindData &bind) {
 		// parallel splits; freshly created or recently altered tables can reject AS OF SCN
 		// with ORA-01466 until Oracle's DDL/SCN mapping advances.
 		plan_conn.Query(StringUtil::Format("SELECT 1 FROM %s.%s AS OF SCN %s WHERE 1 = 0", quoted_schema.c_str(),
-		                                   quoted_table.c_str(), scn_str.c_str()));
+		                                   quoted_table.c_str(), scn_str.c_str()),
+		                OCI_STRLS_CACHE_DELETE);
 
+		OraclePartitionMetadata part_meta;
+		if (bind.catalog_state) {
+			part_meta =
+			    bind.catalog_state->LoadPartitionMetadataWithConnection(plan_conn, bind.schema_name, bind.table_name);
+		}
+		if (part_meta.is_partitioned && part_meta.partition_names.size() < 2) {
+			return {};
+		}
 		if (part_meta.is_partitioned && part_meta.partition_names.size() >= 2) {
 			const idx_t metadata_limit =
 			    OracleEffectiveMetadataResultLimit(bind.catalog_state ? bind.catalog_state->settings : bind.settings);
@@ -858,12 +1083,13 @@ vector<OracleParallelSplit> TryPlanParallelSplits(const OracleBindData &bind) {
 			if (row.size() < 4) {
 				return {};
 			}
-			uint64_t obj_id = 0;
-			uint64_t rfno = 0;
-			uint64_t block_id = 0;
-			uint64_t blocks = 0;
-			if (!TryParseUInt64(row[0], obj_id) || !TryParseUInt64(row[1], rfno) || !TryParseUInt64(row[2], block_id) ||
-			    !TryParseUInt64(row[3], blocks) || blocks == 0) {
+			idx_t obj_id = 0;
+			idx_t rfno = 0;
+			idx_t block_id = 0;
+			idx_t blocks = 0;
+			if (!TryParseOracleMetadataIndex(row[0], obj_id) || !TryParseOracleMetadataIndex(row[1], rfno) ||
+			    !TryParseOracleMetadataIndex(row[2], block_id) || !TryParseOracleMetadataIndex(row[3], blocks) ||
+			    blocks == 0) {
 				return {};
 			}
 			if (block_id > NumericLimits<uint64_t>::Maximum() - blocks ||
@@ -961,7 +1187,7 @@ vector<OracleParallelSplit> TryPlanParallelSplits(const OracleBindData &bind) {
 			    obj_id_str.c_str(), std::to_string(range.hi_rfno).c_str(), std::to_string(range.hi_block).c_str()));
 		}
 
-		auto rowid_res = plan_conn.Query(StringUtil::Join(union_selects, " UNION ALL "));
+		auto rowid_res = plan_conn.Query(StringUtil::Join(union_selects, " UNION ALL "), OCI_STRLS_CACHE_DELETE);
 		if (rowid_res.rows.size() != ranges.size()) {
 			return {};
 		}
@@ -1055,172 +1281,15 @@ bool OracleBindData::Equals(const FunctionData &other) const {
 	       pushdown_eligible == other_bind_data.pushdown_eligible && oci_types == other_bind_data.oci_types &&
 	       oci_sizes == other_bind_data.oci_sizes && pushdown_clauses == other_bind_data.pushdown_clauses &&
 	       charset_forms == other_bind_data.charset_forms && table_entry == other_bind_data.table_entry &&
-	       pushed_limit == other_bind_data.pushed_limit && pushed_offset == other_bind_data.pushed_offset &&
-	       pushed_order_by == other_bind_data.pushed_order_by &&
+	       estimated_rows == other_bind_data.estimated_rows && pushed_limit == other_bind_data.pushed_limit &&
+	       pushed_offset == other_bind_data.pushed_offset && pushed_order_by == other_bind_data.pushed_order_by &&
 	       pushed_select_exprs == other_bind_data.pushed_select_exprs &&
 	       pushed_group_by == other_bind_data.pushed_group_by && pushed_distinct == other_bind_data.pushed_distinct &&
 	       has_pushed_aggregate == other_bind_data.has_pushed_aggregate &&
 	       is_base_table == other_bind_data.is_base_table &&
 	       owner_is_session_user == other_bind_data.owner_is_session_user &&
 	       schema_name == other_bind_data.schema_name && table_name == other_bind_data.table_name &&
-	       settings == other_bind_data.settings;
-}
-
-OracleScanStreamState::~OracleScanStreamState() {
-	StopPrefetchThread();
-}
-
-void OracleScanStreamState::AllocateBufferSlot(idx_t slot_idx) {
-	auto &slot = slots[slot_idx];
-	if (slot.allocated) {
-		return;
-	}
-	auto ctx = conn_handle->Get();
-	const idx_t col_count = define_plans.size();
-	slot.buffers.resize(col_count);
-	slot.datetime_arrays.resize(col_count);
-	slot.indicators.resize(col_count);
-	slot.return_lens.resize(col_count);
-
-	for (idx_t i = 0; i < col_count; i++) {
-		const auto &plan = define_plans[i];
-		slot.indicators[i].resize(fetch_size);
-		slot.return_lens[i].resize(fetch_size);
-		if (plan.datetime_dtype != 0) {
-			slot.datetime_arrays[i] = OCIDateTimeArray(ctx->envhp, ctx->errhp, plan.datetime_dtype, fetch_size);
-		} else {
-			slot.buffers[i].resize(static_cast<size_t>(plan.element_size) * static_cast<size_t>(fetch_size));
-		}
-	}
-	slot.allocated = true;
-}
-
-void OracleScanStreamState::BindSlotDefines(idx_t slot_idx) {
-	auto &slot = slots[slot_idx];
-	const idx_t col_count = define_plans.size();
-	for (idx_t i = 0; i < col_count; i++) {
-		const auto &plan = define_plans[i];
-		dvoid *valuep = plan.datetime_dtype != 0 ? static_cast<dvoid *>(slot.datetime_arrays[i].Data())
-		                                         : static_cast<dvoid *>(slot.buffers[i].data());
-		CheckOCIError(OCIDefineByPos(stmt.get(), &defines[i], err, static_cast<ub4>(i + 1), valuep,
-		                             static_cast<sb4>(plan.element_size), plan.define_type, slot.indicators[i].data(),
-		                             slot.return_lens[i].data(), nullptr, OCI_DEFAULT),
-		              err, "Failed to define OCI column");
-		if (plan.define_type == SQLT_CHR && plan.charset_form == SQLCS_NCHAR) {
-			ApplyNCharDefineAttributes(defines[i], err);
-		}
-		CheckOCIError(OCIDefineArrayOfStruct(defines[i], err, plan.element_size, sizeof(sb2), sizeof(ub2), 0), err,
-		              "Failed to set OCI array of struct");
-	}
-}
-
-void OracleScanStreamState::StartPrefetchForSlot(idx_t slot_idx) {
-	if (!prefetch_worker_started) {
-		if (!worker_err) {
-			auto ctx = conn_handle->Get();
-			OCIError *raw_worker_err = nullptr;
-			CheckOCIError(
-			    OCIHandleAlloc(ctx->envhp, reinterpret_cast<dvoid **>(&raw_worker_err), OCI_HTYPE_ERROR, 0, nullptr),
-			    ctx->errhp, "Failed to allocate OCI prefetch error handle");
-			worker_err = OCIHandlePtr<OCIError>(raw_worker_err, OCIHandleFreeDeleter {OCI_HTYPE_ERROR});
-		}
-		AllocateBufferSlot(1);
-		prefetch_stop = false;
-
-		prefetch_thread = std::thread([this]() {
-			while (true) {
-				idx_t target_slot = 0;
-				{
-					std::unique_lock<std::mutex> lock(prefetch_mutex);
-					prefetch_cv.wait(lock, [this]() { return prefetch_stop || prefetch_in_flight; });
-					if (prefetch_stop) {
-						return;
-					}
-					target_slot = prefetch_target_slot;
-				}
-
-				auto &slot = slots[target_slot];
-				slot.has_error = false;
-				slot.error_message.clear();
-				slot.truncation_ora1406 = false;
-				slot.rows_fetched = 0;
-				slot.fetch_status = OCI_SUCCESS;
-
-				try {
-					const sword status = OCIStmtFetch2(stmt.get(), worker_err.get(), static_cast<ub4>(fetch_size),
-					                                   OCI_FETCH_NEXT, 0, OCI_DEFAULT);
-					slot.fetch_status = status;
-					if (status != OCI_SUCCESS && status != OCI_SUCCESS_WITH_INFO && status != OCI_NO_DATA) {
-						slot.has_error = true;
-						slot.error_message =
-						    FormatOCIErrorMessage(status, worker_err.get(), "Failed to fetch OCI data");
-					} else {
-						slot.truncation_ora1406 =
-						    (status == OCI_SUCCESS_WITH_INFO && OCIErrorCodeMatches(worker_err.get(), 1406));
-						ub4 rows_fetched = 0;
-						const sword attr_status = OCIAttrGet(stmt.get(), OCI_HTYPE_STMT, &rows_fetched, nullptr,
-						                                     OCI_ATTR_ROWS_FETCHED, worker_err.get());
-						if (attr_status != OCI_SUCCESS && attr_status != OCI_SUCCESS_WITH_INFO) {
-							slot.has_error = true;
-							slot.error_message =
-							    FormatOCIErrorMessage(attr_status, worker_err.get(), "Failed to get rows fetched");
-						} else {
-							slot.rows_fetched = rows_fetched;
-						}
-					}
-				} catch (const std::exception &ex) {
-					slot.has_error = true;
-					slot.error_message = ex.what();
-				} catch (...) {
-					slot.has_error = true;
-					slot.error_message = "Unknown error during OCI background prefetch";
-				}
-
-				{
-					std::lock_guard<std::mutex> lock(prefetch_mutex);
-					prefetch_in_flight = false;
-				}
-				prefetch_cv.notify_one();
-			}
-		});
-		prefetch_worker_started = true;
-	}
-
-	{
-		std::lock_guard<std::mutex> lock(prefetch_mutex);
-		prefetch_target_slot = slot_idx;
-		prefetch_in_flight = true;
-	}
-	prefetch_cv.notify_one();
-	prefetch_pending = true;
-}
-
-void OracleScanStreamState::WaitForPrefetch() {
-	{
-		std::unique_lock<std::mutex> lock(prefetch_mutex);
-		prefetch_cv.wait(lock, [this]() { return !prefetch_in_flight || prefetch_stop; });
-	}
-	prefetch_pending = false;
-}
-
-void OracleScanStreamState::StopPrefetchThread() noexcept {
-	if (!prefetch_worker_started && !prefetch_thread.joinable()) {
-		return;
-	}
-	try {
-		{
-			std::lock_guard<std::mutex> lock(prefetch_mutex);
-			prefetch_stop = true;
-		}
-		prefetch_cv.notify_all();
-		if (prefetch_thread.joinable()) {
-			prefetch_thread.join();
-		}
-		prefetch_worker_started = false;
-		prefetch_in_flight = false;
-		prefetch_pending = false;
-	} catch (...) {
-	}
+	       catalog_state == other_bind_data.catalog_state && settings == other_bind_data.settings;
 }
 
 string BuildOracleScanQuery(const OracleBindData &bind, const vector<idx_t> &active_bind_cols,
@@ -1454,7 +1523,7 @@ unique_ptr<GlobalTableFunctionState> OracleInitGlobal(ClientContext &context, Ta
 	auto &bind = input.bind_data->Cast<OracleBindData>();
 	auto state = make_uniq<OracleScanState>();
 
-	state->column_mapping = BuildOutputColumnMapping(input.column_ids, input.projection_ids, bind.column_names.size());
+	auto column_mapping = BuildOutputColumnMapping(input.column_ids, input.projection_ids, bind.column_names.size());
 
 	bool cannot_prune_query_columns = bind.direct_from_sql.empty() && HasDuplicateColumnNames(bind.original_names);
 	if (cannot_prune_query_columns) {
@@ -1462,14 +1531,14 @@ unique_ptr<GlobalTableFunctionState> OracleInitGlobal(ClientContext &context, Ta
 		for (idx_t i = 0; i < bind.original_names.size(); i++) {
 			state->active_bind_cols.push_back(i);
 		}
-		state->output_to_active_idx.reserve(state->column_mapping.size());
-		for (auto col_id : state->column_mapping) {
+		state->output_to_active_idx.reserve(column_mapping.size());
+		for (auto col_id : column_mapping) {
 			state->output_to_active_idx.push_back(col_id < bind.original_names.size() ? col_id
 			                                                                          : DConstants::INVALID_INDEX);
 		}
 	} else {
-		state->output_to_active_idx.reserve(state->column_mapping.size());
-		for (auto col_id : state->column_mapping) {
+		state->output_to_active_idx.reserve(column_mapping.size());
+		for (auto col_id : column_mapping) {
 			if (col_id == DConstants::INVALID_INDEX || col_id >= bind.original_names.size()) {
 				state->output_to_active_idx.push_back(DConstants::INVALID_INDEX);
 				continue;
@@ -1500,7 +1569,6 @@ unique_ptr<GlobalTableFunctionState> OracleInitGlobal(ClientContext &context, Ta
 	} else {
 		state->fetch_size = MaxValue<idx_t>(1, effective_array);
 	}
-	state->prefetch_rows = OracleEffectivePrefetchRows(bind.settings);
 
 	InitializeFallbackFilterExpression(input, *state);
 	if (state->active_bind_cols.empty()) {
@@ -1636,7 +1704,8 @@ void OracleQueryFunction(ClientContext &context, TableFunctionInput &data, DataC
 			}
 			const auto split_sql =
 			    BuildOracleScanQuery(bind_data, gstate.active_bind_cols, split_where, split.from_sql);
-			PrepareScanStream(*lstate.stream, bind_data, gstate, split_sql, /*reuse_existing_connection=*/true);
+			PrepareScanStream(*lstate.stream, bind_data, gstate, split_sql, /*reuse_existing_connection=*/true,
+			                  OCI_STRLS_CACHE_DELETE);
 		}
 
 		FetchNextChunkFromStream(context, bind_data, gstate, *lstate.stream, output);

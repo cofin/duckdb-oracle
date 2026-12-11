@@ -68,21 +68,21 @@ void OracleConnection::Connect(const std::string &connection_string, const std::
 	call_timeout_ms = OracleEffectiveCallTimeoutMs(settings);
 }
 
-OracleResult OracleConnection::Query(const std::string &query) {
+OracleResult OracleConnection::Query(const std::string &query, ub4 release_mode) {
 	if (!conn_handle) {
 		throw IOException("OracleConnection::Query called before Connect");
 	}
-	return QueryWithStringBinds(query, {});
+	return QueryWithStringBinds(query, {}, release_mode);
 }
 
 OracleResult OracleConnection::QueryWithStringBinds(const std::string &query,
-                                                    const std::vector<std::string> &bind_values) {
+                                                    const std::vector<std::string> &bind_values, ub4 release_mode) {
 	if (!conn_handle) {
 		throw IOException("OracleConnection::QueryWithStringBinds called before Connect");
 	}
 
 	auto ctx = conn_handle->Get();
-	auto stmthp = PrepareOCIStatement(ctx->svchp, ctx->errhp, query, "OCIStmtPrepare2");
+	auto stmthp = PrepareOCIStatement(ctx->svchp, ctx->errhp, query, "OCIStmtPrepare2", release_mode);
 
 	ub4 timeout_ms = static_cast<ub4>(call_timeout_ms);
 	CheckOCIOptionalAttributeORA24315(

@@ -1,5 +1,6 @@
 #include "oracle_catalog_state.hpp"
 #include "oracle_type_conversion.hpp"
+#include "oracle_utils.hpp"
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/common/types/value.hpp"
 #include "duckdb/common/algorithm.hpp"
@@ -52,21 +53,6 @@ static vector<string> ParseNormalizedObjectTypes(const string &object_types) {
 	}
 	return normalized;
 }
-bool IsUppercaseIdentifier(const string &ident) {
-	return !ident.empty() && StringUtil::Upper(ident) == ident;
-}
-
-string BuildIdentifierPredicate(const string &column, const string &value, bool is_upper, vector<string> &bind_values) {
-	if (is_upper) {
-		bind_values.push_back(value);
-		return column + " = :" + std::to_string(bind_values.size());
-	}
-	bind_values.push_back(value);
-	auto p1 = std::to_string(bind_values.size());
-	bind_values.push_back(value);
-	auto p2 = std::to_string(bind_values.size());
-	return "(" + column + " = :" + p1 + " OR " + column + " = UPPER(:" + p2 + "))";
-}
 } // namespace
 
 string OraclePartitionMetadata::ToDebugString() const {
@@ -79,27 +65,41 @@ string OraclePartitionMetadata::ToDebugString() const {
 }
 
 void OracleCatalogState::InitializeMetadata() {
-	OracleConnection conn;
-	conn.Connect(connection_string, wallet_path, settings);
+	string detected_current;
+	string detected_session_user;
+	OracleVersionInfo detected_version;
+	bool version_ok = false;
 
-	lock_guard<std::mutex> guard(lock);
-	try {
-		auto result = conn.Query(
-		    "SELECT SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA'), SYS_CONTEXT('USERENV', 'SESSION_USER') FROM DUAL");
-		if (!result.rows.empty()) {
-			const auto &row = result.rows[0];
-			if (current_schema.empty() && !row.empty() && !row[0].empty()) {
-				current_schema = row[0];
+	{
+		OracleConnection conn;
+		conn.Connect(connection_string, wallet_path, settings);
+		try {
+			auto result = conn.Query(
+			    "SELECT SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA'), SYS_CONTEXT('USERENV', 'SESSION_USER') FROM DUAL");
+			if (!result.rows.empty()) {
+				const auto &row = result.rows[0];
+				if (!row.empty() && !row[0].empty()) {
+					detected_current = row[0];
+				}
+				if (row.size() >= 2 && !row[1].empty()) {
+					detected_session_user = row[1];
+				}
 			}
-			if (row.size() >= 2 && !row[1].empty()) {
-				session_user = row[1];
-			}
+		} catch (const std::exception &) {
 		}
-	} catch (const std::exception &) {
+		version_ok = ProbeOracleVersionWithConnection(conn, detected_version);
 	}
 
-	if (!version_detected) {
-		DetectOracleVersionWithConnection(conn);
+	lock_guard<std::mutex> guard(lock);
+	if (current_schema.empty() && !detected_current.empty()) {
+		current_schema = std::move(detected_current);
+	}
+	if (!detected_session_user.empty()) {
+		session_user = std::move(detected_session_user);
+	}
+	if (!version_detected && version_ok) {
+		version_info = detected_version;
+		version_detected = true;
 	}
 }
 
@@ -209,23 +209,35 @@ shared_ptr<OracleCatalogState> OracleCatalogState::LookupByAlias(const string &a
 }
 
 void OracleCatalogState::DetectCurrentSchema() {
-	lock_guard<std::mutex> guard(lock);
-	if (!current_schema.empty()) {
-		return;
+	{
+		lock_guard<std::mutex> guard(lock);
+		if (!current_schema.empty()) {
+			return;
+		}
 	}
+	string detected_current;
+	string detected_session_user;
 	try {
 		auto result = ExecuteMetadataQuery(
 		    "SELECT SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA'), SYS_CONTEXT('USERENV', 'SESSION_USER') FROM DUAL");
 		if (!result.rows.empty()) {
 			const auto &row = result.rows[0];
 			if (!row.empty() && !row[0].empty()) {
-				current_schema = row[0];
+				detected_current = row[0];
 			}
-			if (session_user.empty() && row.size() >= 2 && !row[1].empty()) {
-				session_user = row[1];
+			if (row.size() >= 2 && !row[1].empty()) {
+				detected_session_user = row[1];
 			}
 		}
 	} catch (const std::exception &) {
+		return;
+	}
+	lock_guard<std::mutex> guard(lock);
+	if (current_schema.empty() && !detected_current.empty()) {
+		current_schema = std::move(detected_current);
+	}
+	if (session_user.empty() && !detected_session_user.empty()) {
+		session_user = std::move(detected_session_user);
 	}
 }
 
@@ -245,74 +257,107 @@ bool OracleCatalogState::IsSessionUserOwner(const string &owner) const {
 }
 
 OracleVersionInfo OracleCatalogState::GetVersionInfo() {
+	{
+		lock_guard<std::mutex> guard(lock);
+		if (version_detected) {
+			return version_info;
+		}
+	}
+
+	OracleVersionInfo detected_version;
+	bool version_ok = false;
+	try {
+		OracleConnection conn;
+		conn.Connect(connection_string, wallet_path, settings);
+		version_ok = ProbeOracleVersionWithConnection(conn, detected_version);
+	} catch (const std::exception &e) {
+		if (settings.debug_show_queries) {
+			fprintf(stderr, "[oracle] Version detection connection failed: %s\n", e.what());
+		}
+	}
+
 	lock_guard<std::mutex> guard(lock);
-	if (!version_detected) {
-		DetectOracleVersionInternal();
+	if (!version_detected && version_ok) {
+		version_info = detected_version;
+		version_detected = true;
 	}
 	return version_info;
 }
 
 vector<string> OracleCatalogState::ListSchemas() {
-	lock_guard<std::mutex> guard(lock);
-	if (!schema_cache.empty()) {
-		return schema_cache;
+	uint64_t gen = 0;
+	string current;
+	{
+		lock_guard<std::mutex> guard(lock);
+		if (!schema_cache.empty()) {
+			return schema_cache;
+		}
+		gen = GetCacheGeneration();
+		current = current_schema;
 	}
 
+	vector<string> schemas;
 	if (settings.lazy_schema_loading) {
-		if (current_schema.empty()) {
-			auto result = ExecuteMetadataQuery(
-			    "SELECT SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA'), SYS_CONTEXT('USERENV', 'SESSION_USER') FROM DUAL");
-			if (!result.rows.empty()) {
-				const auto &row = result.rows[0];
-				if (!row.empty() && !row[0].empty()) {
-					current_schema = row[0];
-				}
-				if (session_user.empty() && row.size() >= 2 && !row[1].empty()) {
-					session_user = row[1];
-				}
-			}
+		if (current.empty()) {
+			DetectCurrentSchema();
+			current = GetCurrentSchema();
 		}
-
-		if (!current_schema.empty()) {
+		if (!current.empty()) {
 			if (settings.use_current_schema) {
-				schema_cache.push_back("main");
+				schemas.push_back("main");
 			}
-			if (current_schema != "main") {
-				schema_cache.push_back(current_schema);
+			if (current != "main") {
+				schemas.push_back(current);
 			}
-			return schema_cache;
+			lock_guard<std::mutex> guard(lock);
+			if (GetCacheGeneration() == gen && schema_cache.empty()) {
+				schema_cache = schemas;
+			}
+			return schemas;
 		}
 	}
 
 	if (settings.use_current_schema) {
-		schema_cache.push_back("main");
+		schemas.push_back("main");
 	}
 	auto result = ExecuteMetadataQuery("SELECT username FROM all_users ORDER BY username");
 	for (auto &row : result.rows) {
 		if (!row.empty() && row[0] != "main") {
-			schema_cache.push_back(row[0]);
+			schemas.push_back(row[0]);
 		}
 	}
-	return schema_cache;
+
+	lock_guard<std::mutex> guard(lock);
+	if (GetCacheGeneration() == gen && schema_cache.empty()) {
+		schema_cache = schemas;
+	}
+	return schemas;
 }
 
 vector<string> OracleCatalogState::ListObjects(const string &schema, const string &object_types) {
-	lock_guard<std::mutex> guard(lock);
-
 	auto cache_key = schema + ":" + object_types;
-	auto entry = object_cache.find(cache_key);
-	if (entry != object_cache.end()) {
-		return entry->second;
+	uint64_t gen = 0;
+	bool use_user_views = false;
+	{
+		lock_guard<std::mutex> guard(lock);
+		auto entry = object_cache.find(cache_key);
+		if (entry != object_cache.end()) {
+			return entry->second;
+		}
+		gen = GetCacheGeneration();
+		use_user_views = !session_user.empty() && schema == session_user;
 	}
 
 	auto normalized_types = ParseNormalizedObjectTypes(object_types);
 	if (normalized_types.empty()) {
-		object_cache.emplace(cache_key, vector<string> {});
+		lock_guard<std::mutex> guard(lock);
+		if (GetCacheGeneration() == gen) {
+			object_cache.emplace(cache_key, vector<string> {});
+		}
 		return {};
 	}
 
-	const bool use_user_views = !session_user.empty() && schema == session_user;
-	const bool schema_upper = IsUppercaseIdentifier(schema);
+	const bool schema_upper = IsUppercaseOracleIdentifier(schema);
 
 	vector<string> placeholders;
 	placeholders.reserve(normalized_types.size());
@@ -320,7 +365,7 @@ vector<string> OracleCatalogState::ListObjects(const string &schema, const strin
 	string owner_pred;
 	if (!use_user_views) {
 		bind_values.reserve((schema_upper ? 1 : 2) + normalized_types.size());
-		owner_pred = BuildIdentifierPredicate("o.owner", schema, schema_upper, bind_values);
+		owner_pred = BuildOracleIdentifierPredicate("o.owner", schema, schema_upper, bind_values);
 	} else {
 		bind_values.reserve(normalized_types.size());
 	}
@@ -379,24 +424,36 @@ vector<string> OracleCatalogState::ListObjects(const string &schema, const strin
 		        (unsigned long)metadata_result_limit);
 	}
 
-	object_cache.emplace(cache_key, objects);
+	lock_guard<std::mutex> guard(lock);
+	if (GetCacheGeneration() == gen) {
+		object_cache.emplace(cache_key, objects);
+	}
 	return objects;
 }
 
 OraclePartitionMetadata OracleCatalogState::LoadPartitionMetadata(const string &schema, const string &table) {
-	OraclePartitionMetadata metadata;
 	try {
 		OracleConnection conn;
 		conn.Connect(connection_string, wallet_path, settings);
+		return LoadPartitionMetadataWithConnection(conn, schema, table);
+	} catch (...) {
+		return OraclePartitionMetadata();
+	}
+}
 
+OraclePartitionMetadata OracleCatalogState::LoadPartitionMetadataWithConnection(OracleConnection &conn,
+                                                                                const string &schema,
+                                                                                const string &table) {
+	OraclePartitionMetadata metadata;
+	try {
 		const bool use_user_views = IsSessionUserOwner(schema);
-		const bool table_upper = IsUppercaseIdentifier(table);
+		const bool table_upper = IsUppercaseOracleIdentifier(table);
 		string resolved_owner;
 		string resolved_table;
 
 		if (use_user_views) {
 			vector<string> bind_values;
-			auto table_pred = BuildIdentifierPredicate("table_name", table, table_upper, bind_values);
+			auto table_pred = BuildOracleIdentifierPredicate("table_name", table, table_upper, bind_values);
 			string order_sql;
 			if (!table_upper) {
 				bind_values.push_back(table);
@@ -416,10 +473,10 @@ OraclePartitionMetadata OracleCatalogState::LoadPartitionMetadata(const string &
 			metadata.partitioning_type = table_result.rows[0][1];
 			metadata.subpartitioning_type = table_result.rows[0][2];
 		} else {
-			const bool schema_upper = IsUppercaseIdentifier(schema);
+			const bool schema_upper = IsUppercaseOracleIdentifier(schema);
 			vector<string> bind_values;
-			auto owner_pred = BuildIdentifierPredicate("owner", schema, schema_upper, bind_values);
-			auto table_pred = BuildIdentifierPredicate("table_name", table, table_upper, bind_values);
+			auto owner_pred = BuildOracleIdentifierPredicate("owner", schema, schema_upper, bind_values);
+			auto table_pred = BuildOracleIdentifierPredicate("table_name", table, table_upper, bind_values);
 			vector<string> order_terms;
 			if (!schema_upper) {
 				bind_values.push_back(schema);
@@ -572,11 +629,11 @@ bool OracleCatalogState::GetObjectName(const string &schema, const string &objec
 	}
 
 	const bool use_user_views = IsSessionUserOwner(schema);
-	const bool object_upper = IsUppercaseIdentifier(object);
+	const bool object_upper = IsUppercaseOracleIdentifier(object);
 
 	if (use_user_views) {
 		vector<string> bind_values;
-		auto object_pred = BuildIdentifierPredicate("object_name", object, object_upper, bind_values);
+		auto object_pred = BuildOracleIdentifierPredicate("object_name", object, object_upper, bind_values);
 		vector<string> placeholders;
 		placeholders.reserve(normalized_types.size());
 		for (const auto &type : normalized_types) {
@@ -612,10 +669,10 @@ bool OracleCatalogState::GetObjectName(const string &schema, const string &objec
 		return false;
 	}
 
-	const bool schema_upper = IsUppercaseIdentifier(schema);
+	const bool schema_upper = IsUppercaseOracleIdentifier(schema);
 	vector<string> bind_values;
-	auto owner_pred = BuildIdentifierPredicate("owner", schema, schema_upper, bind_values);
-	auto object_pred = BuildIdentifierPredicate("object_name", object, object_upper, bind_values);
+	auto owner_pred = BuildOracleIdentifierPredicate("owner", schema, schema_upper, bind_values);
+	auto object_pred = BuildOracleIdentifierPredicate("object_name", object, object_upper, bind_values);
 
 	vector<string> placeholders;
 	placeholders.reserve(normalized_types.size());
@@ -668,7 +725,7 @@ string OracleCatalogState::GetRealSchemaName(const string &name) {
 	}
 
 	OracleResult result;
-	if (IsUppercaseIdentifier(name)) {
+	if (IsUppercaseOracleIdentifier(name)) {
 		result = ExecuteMetadataQueryWithStringBinds(
 		    "SELECT username FROM all_users WHERE username = :1 FETCH FIRST 1 ROWS ONLY", {name});
 	} else {
@@ -688,25 +745,8 @@ string OracleCatalogState::GetRealSchemaName(const string &name) {
 	return "";
 }
 
-void OracleCatalogState::DetectOracleVersionInternal() {
-	if (version_detected) {
-		return;
-	}
-	try {
-		OracleConnection conn;
-		conn.Connect(connection_string, wallet_path, settings);
-		DetectOracleVersionWithConnection(conn);
-	} catch (const std::exception &e) {
-		if (settings.debug_show_queries) {
-			fprintf(stderr, "[oracle] Version detection connection failed: %s\n", e.what());
-		}
-	}
-}
-
-void OracleCatalogState::DetectOracleVersionWithConnection(OracleConnection &conn) {
-	if (version_detected) {
-		return;
-	}
+bool OracleCatalogState::ProbeOracleVersionWithConnection(OracleConnection &conn,
+                                                          OracleVersionInfo &out_version) const {
 	string version_str;
 	bool any_query_succeeded = false;
 
@@ -739,34 +779,33 @@ void OracleCatalogState::DetectOracleVersionWithConnection(OracleConnection &con
 	}
 
 	if (!version_str.empty()) {
-		version_info = OracleVersionInfo {};
+		out_version = OracleVersionInfo {};
 		auto parts = StringUtil::Split(version_str, '.');
 		int32_t parsed = 0;
 		if (!parts.empty() && TryParseOracleMetadataInt(parts[0], parsed)) {
-			version_info.major = parsed;
+			out_version.major = parsed;
 		}
 		if (parts.size() >= 2 && TryParseOracleMetadataInt(parts[1], parsed)) {
-			version_info.minor = parsed;
+			out_version.minor = parsed;
 		}
 		if (parts.size() >= 3 && TryParseOracleMetadataInt(parts[2], parsed)) {
-			version_info.patch = parsed;
+			out_version.patch = parsed;
 		}
 
-		version_info.supports_json_type = (version_info.major >= 21);
-		version_info.supports_vector = (version_info.major >= 23);
-		version_info.supports_vector_serialize =
-		    (version_info.major > 23) || (version_info.major == 23 && version_info.minor >= 4);
+		out_version.supports_json_type = (out_version.major >= 21);
+		out_version.supports_vector = (out_version.major >= 23);
+		out_version.supports_vector_serialize =
+		    (out_version.major > 23) || (out_version.major == 23 && out_version.minor >= 4);
 
 		if (settings.debug_show_queries) {
 			fprintf(stderr, "[oracle] Detected Oracle version: %d.%d.%d (JSON=%s, VECTOR=%s, VECTOR_SERIALIZE=%s)\n",
-			        version_info.major, version_info.minor, version_info.patch,
-			        version_info.supports_json_type ? "yes" : "no", version_info.supports_vector ? "yes" : "no",
-			        version_info.supports_vector_serialize ? "yes" : "no");
+			        out_version.major, out_version.minor, out_version.patch,
+			        out_version.supports_json_type ? "yes" : "no", out_version.supports_vector ? "yes" : "no",
+			        out_version.supports_vector_serialize ? "yes" : "no");
 		}
-		version_detected = true;
-	} else if (any_query_succeeded) {
-		version_detected = true;
+		return true;
 	}
+	return any_query_succeeded;
 }
 
 } // namespace duckdb

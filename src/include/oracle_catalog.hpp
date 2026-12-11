@@ -50,7 +50,8 @@ public:
 
 private:
 	void SyncCacheGenerationLocked();
-	optional_ptr<SchemaCatalogEntry> GetOrCreateSchemaLocked(const string &entry_name, bool verify_exists);
+	optional_ptr<SchemaCatalogEntry> InsertOrGetSchemaLocked(const string &key_name, const string &oracle_schema_name,
+	                                                         uint64_t expected_gen);
 
 	shared_ptr<OracleCatalogState> state;
 	mutable std::mutex schema_lock;

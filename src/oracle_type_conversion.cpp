@@ -155,7 +155,11 @@ timestamp_t DecodeOracleBinaryDate(const uint8_t *bytes, ub2 len, const OracleCo
 	if (!bytes || len != 7) {
 		ThrowConversionError(context, "<SQLT_DAT>", "invalid Oracle binary DATE");
 	}
-	const int32_t year = (static_cast<int32_t>(bytes[0]) - 100) * 100 + (static_cast<int32_t>(bytes[1]) - 100);
+	const int32_t oracle_year = (static_cast<int32_t>(bytes[0]) - 100) * 100 + (static_cast<int32_t>(bytes[1]) - 100);
+	int32_t year = 0;
+	if (!OracleYearToDuckDBYear(oracle_year, year)) {
+		ThrowConversionError(context, "<SQLT_DAT>", "invalid Oracle binary DATE");
+	}
 	const int32_t month = static_cast<int32_t>(bytes[2]);
 	const int32_t day = static_cast<int32_t>(bytes[3]);
 	const int32_t hour = static_cast<int32_t>(bytes[4]) - 1;
@@ -190,9 +194,11 @@ timestamp_t DecodeOracleDateTime(const OCIDateTime *dt, ub2 define_type, OCISess
 		ThrowConversionError(context, "<OCIDateTime>", "invalid OCI datetime fractional seconds");
 	}
 	const int32_t micros = static_cast<int32_t>(fsec / 1000U);
+	int32_t duck_year = 0;
 	date_t date {};
 	timestamp_t ts {};
-	if (!Date::TryFromDate(static_cast<int32_t>(year), static_cast<int32_t>(month), static_cast<int32_t>(day), date) ||
+	if (!OracleYearToDuckDBYear(static_cast<int32_t>(year), duck_year) ||
+	    !Date::TryFromDate(duck_year, static_cast<int32_t>(month), static_cast<int32_t>(day), date) ||
 	    !Time::IsValidTime(static_cast<int32_t>(hour), static_cast<int32_t>(min), static_cast<int32_t>(sec), micros) ||
 	    !Timestamp::TryFromDatetime(
 	        date,
@@ -367,10 +373,18 @@ void PopulateDecimalColumn(Vector &output_vector, const OracleColumnBatch &batch
 }
 
 template <class ElemT>
-void ParseOracleVectorSlice(OracleSlice slice, vector<ElemT> &out, const OracleConversionContext &context) {
+void ParseOracleVectorSliceImpl(const char *data, size_t len, bool enforce_float32, idx_t expected_dims,
+                                vector<ElemT> &out, const OracleConversionContext *context) {
+	auto fail = [&](const string &reason) {
+		if (context) {
+			ThrowConversionError(*context, string(data, len), reason);
+		}
+		throw InvalidInputException("%s", reason.c_str());
+	};
+
 	out.clear();
-	const char *p = slice.ptr;
-	const char *end = p + slice.len;
+	const char *p = data;
+	const char *end = p + len;
 	while (p < end && StringUtil::CharacterIsSpace(*p)) {
 		p++;
 	}
@@ -378,7 +392,7 @@ void ParseOracleVectorSlice(OracleSlice slice, vector<ElemT> &out, const OracleC
 		end--;
 	}
 	if (end - p < 2 || *p != '[' || *(end - 1) != ']') {
-		ThrowConversionError(context, string(slice.ptr, slice.len), "expected VECTOR_SERIALIZE JSON array");
+		fail("expected VECTOR_SERIALIZE JSON array");
 	}
 	p++;
 	end--;
@@ -389,7 +403,13 @@ void ParseOracleVectorSlice(OracleSlice slice, vector<ElemT> &out, const OracleC
 		end--;
 	}
 	if (p == end) {
+		if (expected_dims > 0) {
+			fail("Oracle VECTOR dimension mismatch: expected " + std::to_string(expected_dims) + ", got 0");
+		}
 		return;
+	}
+	if (expected_dims > 0) {
+		out.reserve(expected_dims);
 	}
 	while (true) {
 		const char *tok_start = p;
@@ -404,33 +424,39 @@ void ParseOracleVectorSlice(OracleSlice slice, vector<ElemT> &out, const OracleC
 			tok_end--;
 		}
 		if (tok_start == tok_end) {
-			ThrowConversionError(context, string(slice.ptr, slice.len), "empty VECTOR element");
+			fail("empty VECTOR element");
 		}
 		double val = 0;
 		const size_t tok_len = static_cast<size_t>(tok_end - tok_start);
 		if (!TryCast::Operation<string_t, double>(string_t(tok_start, static_cast<uint32_t>(tok_len)), val)) {
-			ThrowConversionError(context, string(slice.ptr, slice.len),
-			                     "expected numeric VECTOR element: " + DisplayValue(string(tok_start, tok_len)));
+			fail("expected numeric VECTOR element: " + DisplayValue(string(tok_start, tok_len)));
 		}
 		if (!std::isfinite(val)) {
-			ThrowConversionError(context, string(slice.ptr, slice.len),
-			                     "NaN and Infinity are not supported for VECTOR reads");
+			fail("NaN and Infinity are not supported for VECTOR reads");
 		}
-		if constexpr (std::is_same_v<ElemT, double>) {
-			out.push_back(val);
-		} else {
+		if (enforce_float32) {
 			const float fval = static_cast<float>(val);
 			if (!std::isfinite(fval)) {
-				ThrowConversionError(context, string(slice.ptr, slice.len),
-				                     "VECTOR FLOAT element out of range: " + DisplayValue(string(tok_start, tok_len)));
+				fail("VECTOR FLOAT element out of range: " + DisplayValue(string(tok_start, tok_len)));
 			}
-			out.push_back(fval);
+			out.push_back(static_cast<ElemT>(fval));
+		} else {
+			out.push_back(static_cast<ElemT>(val));
 		}
 		if (p == end) {
 			break;
 		}
 		p++;
 	}
+	if (expected_dims > 0 && out.size() != expected_dims) {
+		fail("Oracle VECTOR dimension mismatch: expected " + std::to_string(expected_dims) + ", got " +
+		     std::to_string(out.size()));
+	}
+}
+
+template <class ElemT>
+void ParseOracleVectorSlice(OracleSlice slice, vector<ElemT> &out, const OracleConversionContext &context) {
+	ParseOracleVectorSliceImpl<ElemT>(slice.ptr, slice.len, std::is_same_v<ElemT, float>, 0, out, &context);
 }
 
 template <class ElemT>
@@ -713,84 +739,8 @@ bool TryParseOracleMetadataIndex(const string &raw, idx_t &out) {
 	return true;
 }
 
-void ParseOracleVectorElements(const string &text, const LogicalType &element_type, idx_t expected_dims,
-                               vector<Value> &elements) {
-	elements.clear();
-	const char *p = text.data();
-	const char *end = p + text.size();
-	while (p < end && StringUtil::CharacterIsSpace(*p)) {
-		p++;
-	}
-	while (end > p && StringUtil::CharacterIsSpace(*(end - 1))) {
-		end--;
-	}
-	if (end - p < 2 || *p != '[' || *(end - 1) != ']') {
-		throw InvalidInputException("expected VECTOR_SERIALIZE JSON array");
-	}
-	p++;
-	end--;
-	while (p < end && StringUtil::CharacterIsSpace(*p)) {
-		p++;
-	}
-	while (end > p && StringUtil::CharacterIsSpace(*(end - 1))) {
-		end--;
-	}
-	if (p == end) {
-		if (expected_dims > 0) {
-			auto expected_str = std::to_string(expected_dims);
-			throw InvalidInputException("Oracle VECTOR dimension mismatch: expected %s, got 0", expected_str.c_str());
-		}
-		return;
-	}
-	if (expected_dims > 0) {
-		elements.reserve(expected_dims);
-	}
-
-	while (true) {
-		const char *tok_start = p;
-		while (p < end && *p != ',') {
-			p++;
-		}
-		const char *tok_end = p;
-		while (tok_start < tok_end && StringUtil::CharacterIsSpace(*tok_start)) {
-			tok_start++;
-		}
-		while (tok_end > tok_start && StringUtil::CharacterIsSpace(*(tok_end - 1))) {
-			tok_end--;
-		}
-		if (tok_start == tok_end) {
-			throw InvalidInputException("empty VECTOR element");
-		}
-		double val = 0;
-		size_t tok_len = static_cast<size_t>(tok_end - tok_start);
-		if (!TryCast::Operation<string_t, double>(string_t(tok_start, static_cast<uint32_t>(tok_len)), val)) {
-			throw InvalidInputException("expected numeric VECTOR element: %s",
-			                            DisplayValue(string(tok_start, tok_len)).c_str());
-		}
-		if (!std::isfinite(val)) {
-			throw InvalidInputException("NaN and Infinity are not supported for VECTOR reads");
-		}
-		if (element_type.id() == LogicalTypeId::DOUBLE) {
-			elements.push_back(Value::DOUBLE(val));
-		} else {
-			float fval = static_cast<float>(val);
-			if (!std::isfinite(fval)) {
-				throw InvalidInputException("VECTOR FLOAT element out of range: %s",
-				                            DisplayValue(string(tok_start, tok_len)).c_str());
-			}
-			elements.push_back(Value::FLOAT(fval));
-		}
-		if (p == end) {
-			break;
-		}
-		p++;
-	}
-	if (expected_dims > 0 && elements.size() != expected_dims) {
-		auto expected_str = std::to_string(expected_dims);
-		auto actual_str = std::to_string(elements.size());
-		throw InvalidInputException("Oracle VECTOR dimension mismatch: expected %s, got %s", expected_str.c_str(),
-		                            actual_str.c_str());
-	}
+void ParseOracleVectorDoubles(const char *data, size_t len, bool is_float64, idx_t expected_dims, vector<double> &out) {
+	ParseOracleVectorSliceImpl<double>(data, len, !is_float64, expected_dims, out, nullptr);
 }
 
 } // namespace duckdb

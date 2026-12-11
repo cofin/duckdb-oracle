@@ -70,6 +70,8 @@ public:
 	vector<string> ListSchemas();
 	vector<string> ListObjects(const string &schema, const string &object_types);
 	OraclePartitionMetadata LoadPartitionMetadata(const string &schema, const string &table);
+	OraclePartitionMetadata LoadPartitionMetadataWithConnection(OracleConnection &conn, const string &schema,
+	                                                            const string &table);
 
 	// Synonym resolution (returns empty pair if not found)
 	pair<string, string> ResolveSynonym(const string &schema, const string &synonym_name, bool &found);
@@ -84,8 +86,7 @@ public:
 	OracleSettings settings;
 
 private:
-	void DetectOracleVersionInternal();
-	void DetectOracleVersionWithConnection(OracleConnection &conn);
+	bool ProbeOracleVersionWithConnection(OracleConnection &conn, OracleVersionInfo &out_version) const;
 
 	mutable std::mutex lock;
 	string configured_current_schema;

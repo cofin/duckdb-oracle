@@ -29,10 +29,6 @@ namespace duckdb {
 
 namespace {
 
-bool IsAlreadyUppercase(const string &value) {
-	return !value.empty() && StringUtil::Upper(value) == value;
-}
-
 bool TryResolveWriteMetadataFromCache(OracleWriteBindData &data) {
 	if (data.cached_column_metadata.empty() || data.column_names.empty() ||
 	    data.column_names.size() != data.column_types.size()) {
@@ -110,7 +106,7 @@ void ResolveOracleWriteTargetMetadata(OracleWriteBindData &data) {
 	string query;
 	vector<string> bind_values;
 	if (data.schema_name.empty()) {
-		if (IsAlreadyUppercase(data.object_name)) {
+		if (IsUppercaseOracleIdentifier(data.object_name)) {
 			query = "SELECT owner, table_name, column_name, data_type, data_type_owner, data_precision, data_scale, "
 			        "data_length, char_used, char_length FROM all_tab_columns "
 			        "WHERE owner = SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA') "
@@ -130,8 +126,8 @@ void ResolveOracleWriteTargetMetadata(OracleWriteBindData &data) {
 			bind_values.push_back(data.object_name);
 		}
 	} else {
-		const bool schema_upper = IsAlreadyUppercase(data.schema_name);
-		const bool table_upper = IsAlreadyUppercase(data.object_name);
+		const bool schema_upper = IsUppercaseOracleIdentifier(data.schema_name);
+		const bool table_upper = IsUppercaseOracleIdentifier(data.object_name);
 		if (schema_upper && table_upper) {
 			query = "SELECT owner, table_name, column_name, data_type, data_type_owner, data_precision, data_scale, "
 			        "data_length, char_used, char_length FROM all_tab_columns "
@@ -365,7 +361,6 @@ void BuildOracleWriteColumnPlans(OracleWriteBindData &data) {
 			plan.datetime_dtype = OCI_DTYPE_TIMESTAMP_LTZ;
 		} else if (IsOracleVectorType(oracle_type)) {
 			plan.kind = OracleWriteColumnKind::VECTOR_TEXT;
-			plan.is_vector = true;
 			auto upper_type = StringUtil::Upper(oracle_type);
 			plan.vector_is_float64 = StringUtil::Contains(upper_type, "FLOAT64");
 			plan.vector_expected_dim = ParseOracleVectorDimension(oracle_type);
@@ -423,31 +418,39 @@ string OracleVectorErrorPrefix(const string &column_name, const string &oracle_t
 	                          type.c_str());
 }
 
-string NormalizeOracleVectorString(const string &input, const OracleWriteColumnPlan &plan, const string &column_name,
-                                   const string &oracle_type) {
+void FormatNormalizedOracleVectorSlice(const char *data, size_t len, const OracleWriteColumnPlan &plan,
+                                       const string &column_name, const string &oracle_type,
+                                       vector<double> &scratch_values, duckdb_fmt::memory_buffer &scratch_buf) {
 	if (plan.vector_unsupported_format) {
 		throw InvalidInputException("%s: VECTOR INT8 and BINARY target formats are not supported yet",
 		                            OracleVectorErrorPrefix(column_name, oracle_type).c_str());
 	}
-	auto element_type = plan.vector_is_float64 ? LogicalType::DOUBLE : LogicalType::FLOAT;
-	vector<Value> element_values;
 	try {
-		ParseOracleVectorElements(input, element_type, plan.vector_expected_dim, element_values);
+		ParseOracleVectorDoubles(data, len, plan.vector_is_float64, plan.vector_expected_dim, scratch_values);
 	} catch (const std::exception &ex) {
 		throw InvalidInputException("%s: %s. Value: \"%s\"", OracleVectorErrorPrefix(column_name, oracle_type).c_str(),
-		                            ex.what(), input.c_str());
+		                            ex.what(), string(data, len).c_str());
 	}
-	duckdb_fmt::memory_buffer buf;
-	buf.push_back('[');
-	for (idx_t i = 0; i < element_values.size(); i++) {
+	scratch_buf.clear();
+	scratch_buf.push_back('[');
+	for (idx_t i = 0; i < scratch_values.size(); i++) {
 		if (i > 0) {
-			buf.push_back(',');
-			buf.push_back(' ');
+			scratch_buf.push_back(',');
+			scratch_buf.push_back(' ');
 		}
-		duckdb_fmt::format_to(std::back_inserter(buf), "{}", element_values[i].GetValue<double>());
+		duckdb_fmt::format_to(std::back_inserter(scratch_buf), "{}", scratch_values[i]);
 	}
-	buf.push_back(']');
-	return duckdb_fmt::to_string(buf);
+	scratch_buf.push_back(']');
+}
+
+sb2 ConvertDuckDBYearForOracleWrite(int32_t duck_year, const string &column_name) {
+	sb2 oracle_year = 0;
+	if (!DuckDBYearToOracleYear(duck_year, oracle_year)) {
+		throw InvalidInputException(
+		    "Oracle write value for column '%s' has year %d outside Oracle DATE/TIMESTAMP range (-4712..9999)",
+		    column_name.c_str(), duck_year);
+	}
+	return oracle_year;
 }
 
 string BuildOracleWriteInsertSQL(const OracleWriteBindData &data) {
@@ -545,8 +548,9 @@ void ConvertTimestampToOCIDate(timestamp_t duck_ts, OCIDate &date, const string 
 	int32_t sec = 0;
 	int32_t micros = 0;
 	Time::Convert(duck_time, hour, min, sec, micros);
+	const sb2 oracle_year = ConvertDuckDBYearForOracleWrite(year, column_name);
 	memset(&date, 0, sizeof(OCIDate));
-	OCIDateSetDate(&date, static_cast<sb2>(year), static_cast<ub1>(month), static_cast<ub1>(day));
+	OCIDateSetDate(&date, oracle_year, static_cast<ub1>(month), static_cast<ub1>(day));
 	OCIDateSetTime(&date, static_cast<ub1>(hour), static_cast<ub1>(min), static_cast<ub1>(sec));
 }
 
@@ -570,9 +574,10 @@ void FormatDateBinaryColumn(Vector &col, const UnifiedVectorFormat &format, idx_
 			int32_t month = 0;
 			int32_t day = 0;
 			Date::Convert(duck_date, year, month, day);
+			const sb2 oracle_year = ConvertDuckDBYearForOracleWrite(year, column_name);
 			OCIDate &date = out.date_values[i];
 			memset(&date, 0, sizeof(OCIDate));
-			OCIDateSetDate(&date, static_cast<sb2>(year), static_cast<ub1>(month), static_cast<ub1>(day));
+			OCIDateSetDate(&date, oracle_year, static_cast<ub1>(month), static_cast<ub1>(day));
 			OCIDateSetTime(&date, 0, 0, 0);
 			out.indicators[i] = 0;
 		}
@@ -1006,6 +1011,8 @@ void FormatVectorTextColumn(Vector &col, const UnifiedVectorFormat &format, idx_
 		return;
 	}
 
+	vector<double> scratch_values;
+	duckdb_fmt::memory_buffer scratch_buf;
 	if (col_type == LogicalTypeId::VARCHAR) {
 		const auto *str_data = UnifiedVectorFormat::GetData<string_t>(format);
 		for (idx_t i = 0; i < count; i++) {
@@ -1015,9 +1022,9 @@ void FormatVectorTextColumn(Vector &col, const UnifiedVectorFormat &format, idx_
 				continue;
 			}
 			const auto &str_val = str_data[sel_idx];
-			auto normalized = NormalizeOracleVectorString(string(str_val.GetData(), str_val.GetSize()), plan,
-			                                              column_name, oracle_type);
-			AppendFormattedTextRow(out, i, normalized.data(), normalized.size(), column_name);
+			FormatNormalizedOracleVectorSlice(str_val.GetData(), str_val.GetSize(), plan, column_name, oracle_type,
+			                                  scratch_values, scratch_buf);
+			AppendFormattedTextRow(out, i, scratch_buf.data(), scratch_buf.size(), column_name);
 		}
 		return;
 	}
@@ -1028,8 +1035,10 @@ void FormatVectorTextColumn(Vector &col, const UnifiedVectorFormat &format, idx_
 			SetFormattedTextNull(out, i);
 			continue;
 		}
-		auto normalized = NormalizeOracleVectorString(col.GetValue(i).ToString(), plan, column_name, oracle_type);
-		AppendFormattedTextRow(out, i, normalized.data(), normalized.size(), column_name);
+		auto raw = col.GetValue(i).ToString();
+		FormatNormalizedOracleVectorSlice(raw.data(), raw.size(), plan, column_name, oracle_type, scratch_values,
+		                                  scratch_buf);
+		AppendFormattedTextRow(out, i, scratch_buf.data(), scratch_buf.size(), column_name);
 	}
 }
 
@@ -1156,7 +1165,6 @@ OracleWriteGlobalState::~OracleWriteGlobalState() {
 }
 
 void OracleWriteGlobalState::SinkFormatted(const OracleWriteBindData &bind_data, const OracleWriteLocalState &lstate) {
-	std::lock_guard<std::mutex> guard(sink_lock);
 	if (aborted) {
 		return;
 	}
@@ -1201,7 +1209,6 @@ void OracleWriteGlobalState::SinkFormatted(const OracleWriteBindData &bind_data,
 }
 
 void OracleWriteGlobalState::FinalizeAndCommit() {
-	std::unique_lock<std::mutex> guard(sink_lock);
 	if (aborted) {
 		return;
 	}
@@ -1220,7 +1227,6 @@ void OracleWriteGlobalState::FinalizeAndCommit() {
 			connection->ClearTransactionDirty();
 		}
 	} catch (...) {
-		guard.unlock();
 		RollbackUncommitted();
 		throw;
 	}
@@ -1228,7 +1234,6 @@ void OracleWriteGlobalState::FinalizeAndCommit() {
 
 void OracleWriteGlobalState::RollbackUncommitted() noexcept {
 	try {
-		std::lock_guard<std::mutex> guard(sink_lock);
 		WaitForAsyncWorkerLocked(false);
 		buffer_sets[0].staged_rows = 0;
 		buffer_sets[1].staged_rows = 0;
@@ -1269,6 +1274,9 @@ void OracleWriteGlobalState::EnsureBufferSetInitialized(idx_t buf_idx, const Ora
 
 	auto ctx = connection->Get();
 	const idx_t col_count = active_plans.size();
+	if (bind_handles.empty()) {
+		bind_handles.assign(col_count, nullptr);
+	}
 	buf_set.columns.resize(col_count);
 	for (idx_t col_idx = 0; col_idx < col_count; col_idx++) {
 		auto &col_buf = buf_set.columns[col_idx];
@@ -1282,7 +1290,7 @@ void OracleWriteGlobalState::EnsureBufferSetInitialized(idx_t buf_idx, const Ora
 		if (plan.kind == OracleWriteColumnKind::DATE_BINARY) {
 			col_buf.date_values.resize(max_batch_size);
 		} else if (plan.kind == OracleWriteColumnKind::DATETIME_BINARY) {
-			col_buf.datetime_values.Allocate(ctx->envhp, ctx->errhp, plan.datetime_dtype, max_batch_size);
+			col_buf.datetime_values.Allocate(ctx->envhp, plan.datetime_dtype, max_batch_size);
 		} else {
 			col_buf.char_buffer.resize(static_cast<size_t>(max_batch_size) * initial_size);
 		}
@@ -1346,7 +1354,7 @@ void OracleWriteGlobalState::BindBufferSetIfNeeded(idx_t buf_idx) {
 			value_ptr = static_cast<void *>(col_buf.char_buffer.data());
 		}
 
-		CheckOCIError(OCIBindByPos(stmthp.get(), &col_buf.bind_handle, ctx->errhp, static_cast<ub4>(col_idx + 1),
+		CheckOCIError(OCIBindByPos(stmthp.get(), &bind_handles[col_idx], ctx->errhp, static_cast<ub4>(col_idx + 1),
 		                           value_ptr, static_cast<sb4>(col_buf.element_size), plan.bind_type,
 		                           col_buf.indicators.data(), col_buf.lengths.data(), nullptr, 0, nullptr, OCI_DEFAULT),
 		              ctx->errhp, "OCIBindByPos");
@@ -1354,14 +1362,14 @@ void OracleWriteGlobalState::BindBufferSetIfNeeded(idx_t buf_idx) {
 		if (plan.bind_type == SQLT_CHR && plan.charset_form == SQLCS_NCHAR) {
 			ub1 csform = SQLCS_NCHAR;
 			CheckOCIError(
-			    OCIAttrSet(col_buf.bind_handle, OCI_HTYPE_BIND, &csform, 0, OCI_ATTR_CHARSET_FORM, ctx->errhp),
+			    OCIAttrSet(bind_handles[col_idx], OCI_HTYPE_BIND, &csform, 0, OCI_ATTR_CHARSET_FORM, ctx->errhp),
 			    ctx->errhp, "OCIAttrSet OCI_ATTR_CHARSET_FORM");
 			ub2 csid = OCI_CHARSET_AL32UTF8;
-			CheckOCIError(OCIAttrSet(col_buf.bind_handle, OCI_HTYPE_BIND, &csid, 0, OCI_ATTR_CHARSET_ID, ctx->errhp),
+			CheckOCIError(OCIAttrSet(bind_handles[col_idx], OCI_HTYPE_BIND, &csid, 0, OCI_ATTR_CHARSET_ID, ctx->errhp),
 			              ctx->errhp, "OCIAttrSet OCI_ATTR_CHARSET_ID");
 		}
 
-		CheckOCIError(OCIBindArrayOfStruct(col_buf.bind_handle, ctx->errhp, static_cast<ub4>(col_buf.element_size),
+		CheckOCIError(OCIBindArrayOfStruct(bind_handles[col_idx], ctx->errhp, static_cast<ub4>(col_buf.element_size),
 		                                   static_cast<ub4>(sizeof(sb2)), static_cast<ub4>(sizeof(ub2)), 0),
 		              ctx->errhp, "OCIBindArrayOfStruct");
 		col_buf.needs_rebind = false;
@@ -1403,46 +1411,22 @@ void OracleWriteGlobalState::StageRows(idx_t buf_idx, const OracleWriteBindData 
 
 		switch (plan.kind) {
 		case OracleWriteColumnKind::INT64_BINARY: {
-			if (element_size == sizeof(int64_t)) {
-				memcpy(col_buf.char_buffer.data() + (static_cast<size_t>(dst_offset) * sizeof(int64_t)),
-				       formatted.int_values.data() + src_offset, static_cast<size_t>(row_count) * sizeof(int64_t));
-				for (idx_t i = 0; i < row_count; i++) {
-					const idx_t dst_idx = dst_offset + i;
-					lengths[dst_idx] = (indicators[dst_idx] == -1) ? 0 : static_cast<ub2>(sizeof(int64_t));
-				}
-			} else {
-				for (idx_t i = 0; i < row_count; i++) {
-					const idx_t dst_idx = dst_offset + i;
-					if (indicators[dst_idx] == -1) {
-						lengths[dst_idx] = 0;
-					} else {
-						memcpy(col_buf.char_buffer.data() + (static_cast<size_t>(dst_idx) * element_size),
-						       &formatted.int_values[src_offset + i], sizeof(int64_t));
-						lengths[dst_idx] = static_cast<ub2>(sizeof(int64_t));
-					}
-				}
+			D_ASSERT(element_size == sizeof(int64_t));
+			memcpy(col_buf.char_buffer.data() + (static_cast<size_t>(dst_offset) * sizeof(int64_t)),
+			       formatted.int_values.data() + src_offset, static_cast<size_t>(row_count) * sizeof(int64_t));
+			for (idx_t i = 0; i < row_count; i++) {
+				const idx_t dst_idx = dst_offset + i;
+				lengths[dst_idx] = (indicators[dst_idx] == -1) ? 0 : static_cast<ub2>(sizeof(int64_t));
 			}
 			break;
 		}
 		case OracleWriteColumnKind::DOUBLE_BINARY: {
-			if (element_size == sizeof(double)) {
-				memcpy(col_buf.char_buffer.data() + (static_cast<size_t>(dst_offset) * sizeof(double)),
-				       formatted.double_values.data() + src_offset, static_cast<size_t>(row_count) * sizeof(double));
-				for (idx_t i = 0; i < row_count; i++) {
-					const idx_t dst_idx = dst_offset + i;
-					lengths[dst_idx] = (indicators[dst_idx] == -1) ? 0 : static_cast<ub2>(sizeof(double));
-				}
-			} else {
-				for (idx_t i = 0; i < row_count; i++) {
-					const idx_t dst_idx = dst_offset + i;
-					if (indicators[dst_idx] == -1) {
-						lengths[dst_idx] = 0;
-					} else {
-						memcpy(col_buf.char_buffer.data() + (static_cast<size_t>(dst_idx) * element_size),
-						       &formatted.double_values[src_offset + i], sizeof(double));
-						lengths[dst_idx] = static_cast<ub2>(sizeof(double));
-					}
-				}
+			D_ASSERT(element_size == sizeof(double));
+			memcpy(col_buf.char_buffer.data() + (static_cast<size_t>(dst_offset) * sizeof(double)),
+			       formatted.double_values.data() + src_offset, static_cast<size_t>(row_count) * sizeof(double));
+			for (idx_t i = 0; i < row_count; i++) {
+				const idx_t dst_idx = dst_offset + i;
+				lengths[dst_idx] = (indicators[dst_idx] == -1) ? 0 : static_cast<ub2>(sizeof(double));
 			}
 			break;
 		}
@@ -1481,11 +1465,14 @@ void OracleWriteGlobalState::StageRows(idx_t buf_idx, const OracleWriteBindData 
 				int32_t micros = 0;
 				Time::Convert(duck_time, hour, min, sec, micros);
 
+				const string &col_name = col_idx < bind_data.column_names.size() ? bind_data.column_names[col_idx] : "";
+				const sb2 oracle_year = ConvertDuckDBYearForOracleWrite(year, col_name);
+
 				OCIDateTime *dt = col_buf.datetime_values[dst_idx];
-				CheckOCIError(OCIDateTimeConstruct(ctx->authp, ctx->errhp, dt, static_cast<sb2>(year),
-				                                   static_cast<ub1>(month), static_cast<ub1>(day),
-				                                   static_cast<ub1>(hour), static_cast<ub1>(min), static_cast<ub1>(sec),
-				                                   static_cast<ub4>(micros) * 1000U, tz_ptr, tz_len),
+				CheckOCIError(OCIDateTimeConstruct(ctx->authp, ctx->errhp, dt, oracle_year, static_cast<ub1>(month),
+				                                   static_cast<ub1>(day), static_cast<ub1>(hour), static_cast<ub1>(min),
+				                                   static_cast<ub1>(sec), static_cast<ub4>(micros) * 1000U, tz_ptr,
+				                                   tz_len),
 				              ctx->errhp, "OCIDateTimeConstruct");
 				lengths[dst_idx] = static_cast<ub2>(sizeof(OCIDateTime *));
 			}
@@ -1535,9 +1522,9 @@ void OracleWriteGlobalState::FlushBufferSet(idx_t buf_idx, bool allow_async, ub4
 			auto ctx = connection->Get();
 			if (!worker_errhp) {
 				OCIError *raw_worker_err = nullptr;
-				CheckOCIError(OCIHandleAlloc(ctx->envhp, reinterpret_cast<dvoid **>(&raw_worker_err), OCI_HTYPE_ERROR,
-				                             0, nullptr),
-				              ctx->errhp, "Failed to allocate OCI write worker error handle");
+				CheckOCIAllocStatus(OCIHandleAlloc(ctx->envhp, reinterpret_cast<dvoid **>(&raw_worker_err),
+				                                   OCI_HTYPE_ERROR, 0, nullptr),
+				                    "Failed to allocate OCI write worker error handle");
 				worker_errhp = OCIHandlePtr<OCIError>(raw_worker_err, OCIHandleFreeDeleter {OCI_HTYPE_ERROR});
 			}
 			worker_stop = false;
@@ -1550,7 +1537,6 @@ void OracleWriteGlobalState::FlushBufferSet(idx_t buf_idx, bool allow_async, ub4
 		{
 			std::lock_guard<std::mutex> lock(worker_lock);
 			worker_pending_rows = iter_count;
-			worker_pending_mode = OCI_DEFAULT;
 			worker_busy = true;
 		}
 		worker_cv.notify_one();
@@ -1614,7 +1600,6 @@ void OracleWriteGlobalState::StopAsyncWorkerNoThrow() noexcept {
 void OracleWriteGlobalState::AsyncWorkerLoop() {
 	while (true) {
 		idx_t rows_to_execute = 0;
-		ub4 mode_to_execute = OCI_DEFAULT;
 		{
 			std::unique_lock<std::mutex> lock(worker_lock);
 			worker_cv.wait(lock, [this]() { return worker_busy || worker_stop; });
@@ -1624,12 +1609,11 @@ void OracleWriteGlobalState::AsyncWorkerLoop() {
 				return;
 			}
 			rows_to_execute = worker_pending_rows;
-			mode_to_execute = worker_pending_mode;
 		}
 
 		std::exception_ptr exec_error;
 		try {
-			ExecuteBoundStatement(worker_errhp.get(), rows_to_execute, mode_to_execute);
+			ExecuteBoundStatement(worker_errhp.get(), rows_to_execute, OCI_DEFAULT);
 		} catch (...) {
 			exec_error = std::current_exception();
 		}
@@ -1718,7 +1702,6 @@ void OracleWritePrepareChunk(ClientContext &context, const OracleWriteBindData &
 		const string &oracle_type = col_idx < bind_data.oracle_types.size() ? bind_data.oracle_types[col_idx] : "";
 
 		auto &out = lstate.columns[col_idx];
-		out.kind = plan.kind;
 		out.indicators.resize(count);
 
 		switch (plan.kind) {
@@ -1883,10 +1866,6 @@ void OracleWriteSinkFormatted(ExecutionContext &context, OracleWriteBindData &bi
 		gstate.RollbackUncommitted();
 		throw;
 	}
-}
-
-void OracleWriteFinalize(OracleWriteGlobalState &gstate) {
-	gstate.FinalizeAndCommit();
 }
 
 } // namespace duckdb

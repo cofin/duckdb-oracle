@@ -20,4 +20,7 @@ bool OracleSupportsPushdownType(const FunctionData &bind_data, idx_t col_idx);
 bool TryExtractOracleDynamicFilters(const OracleBindData &bind, const TableFilterSet &filters,
                                     const vector<ColumnIndex> &column_indexes, vector<string> &out_clauses);
 
+//! Flatten conjunctions and collect non-optional static filter expressions.
+void StripOptionalAndCollectStaticExpressions(const Expression &expr, vector<unique_ptr<Expression>> &out);
+
 } // namespace duckdb

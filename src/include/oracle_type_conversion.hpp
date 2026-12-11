@@ -32,8 +32,7 @@ bool TryParseOracleMetadataInt(const string &raw, int32_t &out);
 //! Locale-independent non-negative index parser for Oracle catalog metadata columns.
 bool TryParseOracleMetadataIndex(const string &raw, idx_t &out);
 
-//! Parse a serialized Oracle VECTOR JSON array ("[v1, v2, ...]") into DuckDB element values.
-void ParseOracleVectorElements(const string &text, const LogicalType &element_type, idx_t expected_dims,
-                               vector<Value> &elements);
+//! Parse a serialized Oracle VECTOR JSON array ("[v1, v2, ...]") directly into numeric values.
+void ParseOracleVectorDoubles(const char *data, size_t len, bool is_float64, idx_t expected_dims, vector<double> &out);
 
 } // namespace duckdb

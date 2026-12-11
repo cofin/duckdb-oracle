@@ -8,6 +8,8 @@
 
 namespace duckdb {
 
+namespace {
+
 struct OracleInsertGlobalState : public GlobalSinkState {
 	OracleInsertGlobalState(unique_ptr<OracleWriteBindData> bind_data_p, unique_ptr<OracleWriteGlobalState> gstate_p)
 	    : bind_data(std::move(bind_data_p)), gstate(std::move(gstate_p)), insert_count(0) {
@@ -21,6 +23,8 @@ struct OracleInsertGlobalState : public GlobalSinkState {
 struct OracleInsertLocalState : public LocalSinkState {
 	OracleWriteLocalState write_local_state;
 };
+
+} // namespace
 
 PhysicalOracleInsert::PhysicalOracleInsert(PhysicalPlan &physical_plan, vector<LogicalType> types, string schema_name_p,
                                            string table_name_p, string connection_string_p, string wallet_path_p,
@@ -87,7 +91,7 @@ SinkFinalizeType PhysicalOracleInsert::Finalize(Pipeline &pipeline, Event &event
 	(void)context;
 	auto &gstate = input.global_state.Cast<OracleInsertGlobalState>();
 
-	OracleWriteFinalize(*gstate.gstate);
+	gstate.gstate->FinalizeAndCommit();
 
 	return SinkFinalizeType::READY;
 }

@@ -1,5 +1,6 @@
 #include "oracle_optimizer.hpp"
 
+#include "oracle_pushdown.hpp"
 #include "oracle_table_function.hpp"
 #include "oracle_utils.hpp"
 
@@ -102,20 +103,13 @@ vector<idx_t> CollectBindColumnsForExplain(const LogicalGet &get, const OracleBi
 	return active_cols;
 }
 
-void StripOptionalAndCollectStatic(const Expression &expr, vector<unique_ptr<Expression>> &out) {
-	if (ExpressionFilter::IsOptionalExpression(expr)) {
-		return;
-	}
-	if (expr.GetExpressionType() == ExpressionType::CONJUNCTION_AND) {
-		const auto &conj = expr.Cast<BoundConjunctionExpression>();
-		for (const auto &child : conj.GetChildren()) {
-			if (child) {
-				StripOptionalAndCollectStatic(*child, out);
-			}
+bool HasUnsafeProjectionExpression(const LogicalProjection &proj) {
+	for (const auto &expr : proj.expressions) {
+		if (expr && (expr->IsVolatile() || expr->CanThrow())) {
+			return true;
 		}
-		return;
 	}
-	out.push_back(expr.Copy());
+	return false;
 }
 
 void LiftStaticTableFilters(unique_ptr<LogicalOperator> &op) {
@@ -147,7 +141,7 @@ void LiftStaticTableFilters(unique_ptr<LogicalOperator> &op) {
 		BoundColumnRefExpression col_ref(col_type, ColumnBinding(get->table_index, proj_idx));
 		auto full_expr = entry.Filter().ToExpression(col_ref);
 		if (full_expr) {
-			StripOptionalAndCollectStatic(*full_expr, static_predicates);
+			StripOptionalAndCollectStaticExpressions(*full_expr, static_predicates);
 		}
 	}
 
@@ -179,7 +173,7 @@ void LiftStaticTableFilters(unique_ptr<LogicalOperator> &op) {
 		if (!all_refs_valid) {
 			return;
 		}
-		StripOptionalAndCollectStatic(*expr_copy, static_predicates);
+		StripOptionalAndCollectStaticExpressions(*expr_copy, static_predicates);
 	}
 
 	get->table_filters.ClearFilters();
@@ -370,6 +364,10 @@ bool TryPushdownAggregate(unique_ptr<LogicalOperator> &op, CorrelatedColumnBindi
 			    bind_col_idx >= bind->charset_forms.size()) {
 				return false;
 			}
+			// AL16UTF16 binary order differs from UTF-8 code-point order above U+DFFF.
+			if (bind->charset_forms[bind_col_idx] == SQLCS_NCHAR) {
+				return false;
+			}
 			if (agg.GetReturnType() != bind->original_types[bind_col_idx]) {
 				return false;
 			}
@@ -428,7 +426,8 @@ bool TryPushdownAggregate(unique_ptr<LogicalOperator> &op, CorrelatedColumnBindi
 
 	bind->query = BuildOracleScanQuery(*bind, all_cols);
 	replacer.AddReplacements(old_bindings, get->GetColumnBindings());
-	op = std::move(aggr.children[0]);
+	auto child = std::move(aggr.children[0]);
+	op = std::move(child);
 	return true;
 }
 
@@ -510,7 +509,8 @@ bool TryPushdownDistinct(unique_ptr<LogicalOperator> &op) {
 
 	bind->pushed_distinct = true;
 	bind->query = BuildOracleScanQuery(*bind, CollectBindColumnsForExplain(*get, *bind));
-	op = std::move(distinct.children[0]);
+	auto child = std::move(distinct.children[0]);
+	op = std::move(child);
 	return true;
 }
 
@@ -533,6 +533,9 @@ bool TryPushdownTopN(ClientContext &context, unique_ptr<LogicalOperator> &op) {
 	    bind->pushed_offset.IsValid() || !bind->pushed_order_by.empty()) {
 		return false;
 	}
+	if (proj != nullptr && HasUnsafeProjectionExpression(*proj)) {
+		return false;
+	}
 
 	const auto &db_config = DBConfig::GetConfig(context);
 	vector<string> order_by_clauses;
@@ -543,6 +546,10 @@ bool TryPushdownTopN(ClientContext &context, unique_ptr<LogicalOperator> &op) {
 		}
 		idx_t bind_col_idx = 0;
 		if (!ResolveDirectScanColumn(*node.expression, *get, *bind, proj, bind_col_idx)) {
+			return false;
+		}
+		// AL16UTF16 binary order differs from UTF-8 code-point order above U+DFFF.
+		if (bind_col_idx < bind->charset_forms.size() && bind->charset_forms[bind_col_idx] == SQLCS_NCHAR) {
 			return false;
 		}
 		const auto order = db_config.ResolveOrder(context, node.type);
@@ -563,7 +570,8 @@ bool TryPushdownTopN(ClientContext &context, unique_ptr<LogicalOperator> &op) {
 		bind->pushed_offset = topn.offset;
 	}
 	bind->query = BuildOracleScanQuery(*bind, CollectBindColumnsForExplain(*get, *bind));
-	op = std::move(topn.children[0]);
+	auto child = std::move(topn.children[0]);
+	op = std::move(child);
 	return true;
 }
 
@@ -599,6 +607,9 @@ bool TryPushdownLimit(unique_ptr<LogicalOperator> &op) {
 	if (get->dynamic_filters || bind->pushed_limit.IsValid() || bind->pushed_offset.IsValid()) {
 		return false;
 	}
+	if (proj != nullptr && HasUnsafeProjectionExpression(*proj)) {
+		return false;
+	}
 
 	if (limit_type == LimitNodeType::CONSTANT_VALUE) {
 		bind->pushed_limit = limit.limit_val.GetConstantValue();
@@ -607,7 +618,8 @@ bool TryPushdownLimit(unique_ptr<LogicalOperator> &op) {
 		bind->pushed_offset = limit.offset_val.GetConstantValue();
 	}
 	bind->query = BuildOracleScanQuery(*bind, CollectBindColumnsForExplain(*get, *bind));
-	op = std::move(limit.children[0]);
+	auto child = std::move(limit.children[0]);
+	op = std::move(child);
 	return true;
 }
 

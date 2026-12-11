@@ -947,4 +947,21 @@ bool TryExtractOracleDynamicFilters(const OracleBindData &bind, const TableFilte
 	return !out_clauses.empty();
 }
 
+void StripOptionalAndCollectStaticExpressions(const Expression &expr, vector<unique_ptr<Expression>> &out) {
+	if (ExpressionFilter::IsOptionalExpression(expr)) {
+		return;
+	}
+	if (expr.GetExpressionClass() == ExpressionClass::BOUND_CONJUNCTION &&
+	    expr.GetExpressionType() == ExpressionType::CONJUNCTION_AND) {
+		const auto &conj = expr.Cast<BoundConjunctionExpression>();
+		for (const auto &child : conj.GetChildren()) {
+			if (child) {
+				StripOptionalAndCollectStaticExpressions(*child, out);
+			}
+		}
+		return;
+	}
+	out.push_back(expr.Copy());
+}
+
 } // namespace duckdb

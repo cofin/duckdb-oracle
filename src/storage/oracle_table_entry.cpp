@@ -46,22 +46,6 @@ struct GroupedTableRows {
 	vector<const std::vector<std::string> *> rows;
 };
 
-bool IsUppercaseIdentifier(const string &ident) {
-	return !ident.empty() && StringUtil::Upper(ident) == ident;
-}
-
-string BuildIdentifierPredicate(const string &column, const string &value, bool is_upper, vector<string> &bind_values) {
-	if (is_upper) {
-		bind_values.push_back(value);
-		return column + " = :" + std::to_string(bind_values.size());
-	}
-	bind_values.push_back(value);
-	auto p1 = std::to_string(bind_values.size());
-	bind_values.push_back(value);
-	auto p2 = std::to_string(bind_values.size());
-	return "(" + column + " = :" + p1 + " OR " + column + " = UPPER(:" + p2 + "))";
-}
-
 string FormatVectorTypeSpec(const string &dim_raw, const string &fmt_raw) {
 	auto dim_str = dim_raw;
 	StringUtil::Trim(dim_str);
@@ -92,11 +76,14 @@ unordered_map<string, idx_t> LoadSpatialSRIDs(OracleConnection &conn, OracleCata
 		vector<string> bind_values;
 		string query;
 		if (state.IsSessionUserOwner(schema)) {
-			auto table_pred = BuildIdentifierPredicate("TABLE_NAME", table, IsUppercaseIdentifier(table), bind_values);
+			auto table_pred =
+			    BuildOracleIdentifierPredicate("TABLE_NAME", table, IsUppercaseOracleIdentifier(table), bind_values);
 			query = "SELECT COLUMN_NAME, SRID FROM USER_SDO_GEOM_METADATA WHERE " + table_pred;
 		} else {
-			auto owner_pred = BuildIdentifierPredicate("OWNER", schema, IsUppercaseIdentifier(schema), bind_values);
-			auto table_pred = BuildIdentifierPredicate("TABLE_NAME", table, IsUppercaseIdentifier(table), bind_values);
+			auto owner_pred =
+			    BuildOracleIdentifierPredicate("OWNER", schema, IsUppercaseOracleIdentifier(schema), bind_values);
+			auto table_pred =
+			    BuildOracleIdentifierPredicate("TABLE_NAME", table, IsUppercaseOracleIdentifier(table), bind_values);
 			query = "SELECT COLUMN_NAME, SRID FROM ALL_SDO_GEOM_METADATA WHERE " + owner_pred + " AND " + table_pred;
 		}
 		auto result = conn.QueryWithStringBinds(query, bind_values);
@@ -123,12 +110,15 @@ unordered_map<string, string> LoadVectorColumnTypes(OracleConnection &conn, Orac
 		vector<string> bind_values;
 		string query;
 		if (state.IsSessionUserOwner(schema)) {
-			auto table_pred = BuildIdentifierPredicate("table_name", table, IsUppercaseIdentifier(table), bind_values);
+			auto table_pred =
+			    BuildOracleIdentifierPredicate("table_name", table, IsUppercaseOracleIdentifier(table), bind_values);
 			query = "SELECT column_name, vector_dimension_count, vector_data_format FROM user_vec_columns WHERE " +
 			        table_pred;
 		} else {
-			auto owner_pred = BuildIdentifierPredicate("owner", schema, IsUppercaseIdentifier(schema), bind_values);
-			auto table_pred = BuildIdentifierPredicate("table_name", table, IsUppercaseIdentifier(table), bind_values);
+			auto owner_pred =
+			    BuildOracleIdentifierPredicate("owner", schema, IsUppercaseOracleIdentifier(schema), bind_values);
+			auto table_pred =
+			    BuildOracleIdentifierPredicate("table_name", table, IsUppercaseOracleIdentifier(table), bind_values);
 			query = "SELECT column_name, vector_dimension_count, vector_data_format FROM all_vec_columns WHERE " +
 			        owner_pred + " AND " + table_pred;
 		}
@@ -156,7 +146,8 @@ LoadSchemaSpatialSRIDs(OracleConnection &conn, OracleCatalogState &state, const 
 			result = conn.Query("SELECT TABLE_NAME, COLUMN_NAME, SRID FROM USER_SDO_GEOM_METADATA");
 		} else {
 			vector<string> bind_values;
-			auto owner_pred = BuildIdentifierPredicate("OWNER", schema, IsUppercaseIdentifier(schema), bind_values);
+			auto owner_pred =
+			    BuildOracleIdentifierPredicate("OWNER", schema, IsUppercaseOracleIdentifier(schema), bind_values);
 			result = conn.QueryWithStringBinds(
 			    "SELECT TABLE_NAME, COLUMN_NAME, SRID FROM ALL_SDO_GEOM_METADATA WHERE " + owner_pred, bind_values);
 		}
@@ -185,7 +176,8 @@ LoadSchemaVectorColumnTypes(OracleConnection &conn, OracleCatalogState &state, c
 			                    "FROM user_vec_columns");
 		} else {
 			vector<string> bind_values;
-			auto owner_pred = BuildIdentifierPredicate("owner", schema, IsUppercaseIdentifier(schema), bind_values);
+			auto owner_pred =
+			    BuildOracleIdentifierPredicate("owner", schema, IsUppercaseOracleIdentifier(schema), bind_values);
 			result =
 			    conn.QueryWithStringBinds("SELECT table_name, column_name, vector_dimension_count, vector_data_format "
 			                              "FROM all_vec_columns WHERE " +
@@ -301,13 +293,13 @@ void LoadColumns(OracleCatalogState &state, string &schema, string &table, vecto
 	conn.Connect(state.connection_string, state.wallet_path, state.settings);
 
 	const bool use_user_views = state.IsSessionUserOwner(schema);
-	const bool table_upper = IsUppercaseIdentifier(table);
+	const bool table_upper = IsUppercaseOracleIdentifier(table);
 	const auto layout = TabColumnsLayout::ForQuery(!use_user_views);
 
 	OracleResult result;
 	if (use_user_views) {
 		vector<string> bind_values;
-		auto table_pred = BuildIdentifierPredicate("c.table_name", table, table_upper, bind_values);
+		auto table_pred = BuildOracleIdentifierPredicate("c.table_name", table, table_upper, bind_values);
 		string order_sql;
 		if (table_upper) {
 			order_sql = "ORDER BY c.table_name, c.column_id";
@@ -330,10 +322,10 @@ void LoadColumns(OracleCatalogState &state, string &schema, string &table, vecto
 		                       table_pred.c_str(), order_sql.c_str());
 		result = conn.QueryWithStringBinds(query, bind_values);
 	} else {
-		const bool schema_upper = IsUppercaseIdentifier(schema);
+		const bool schema_upper = IsUppercaseOracleIdentifier(schema);
 		vector<string> bind_values;
-		auto owner_pred = BuildIdentifierPredicate("c.owner", schema, schema_upper, bind_values);
-		auto table_pred = BuildIdentifierPredicate("c.table_name", table, table_upper, bind_values);
+		auto owner_pred = BuildOracleIdentifierPredicate("c.owner", schema, schema_upper, bind_values);
+		auto table_pred = BuildOracleIdentifierPredicate("c.table_name", table, table_upper, bind_values);
 		vector<string> order_terms;
 		if (!schema_upper) {
 			bind_values.push_back(schema);
@@ -631,9 +623,9 @@ vector<unique_ptr<OracleTableEntry>> OracleTableEntry::CreateBulk(Catalog &catal
 		                    "LEFT JOIN user_tables t ON t.table_name = c.table_name "
 		                    "ORDER BY c.table_name, c.column_id");
 	} else {
-		const bool schema_upper = IsUppercaseIdentifier(oracle_schema);
+		const bool schema_upper = IsUppercaseOracleIdentifier(oracle_schema);
 		vector<string> bind_values;
-		auto owner_pred = BuildIdentifierPredicate("c.owner", oracle_schema, schema_upper, bind_values);
+		auto owner_pred = BuildOracleIdentifierPredicate("c.owner", oracle_schema, schema_upper, bind_values);
 		string order_sql;
 		if (schema_upper) {
 			order_sql = "ORDER BY c.owner, c.table_name, c.column_id";

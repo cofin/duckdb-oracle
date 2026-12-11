@@ -652,6 +652,43 @@ SELECT * FROM oracle_query(oracle_test_conn(), 'SELECT COUNT(*) FROM write_fusio
 ----
 1265
 
+# Symmetric astronomical/historical BC year round-trip and out-of-range year rejection
+query I
+INSERT INTO ora.write_fusion_probe (id, dt_col, ts_col) VALUES
+    (3001, make_timestamp(0, 1, 15, 0, 0, 0), make_timestamp(0, 1, 15, 8, 30, 45.123456)),
+    (3002, make_timestamp(-43, 3, 15, 0, 0, 0), make_timestamp(-43, 3, 15, 12, 0, 0));
+----
+2
+
+query ITT
+SELECT id::INTEGER, dt_txt, ts_txt
+FROM oracle_query(
+    oracle_test_conn(),
+    'SELECT id, TO_CHAR(dt_col, ''SYYYY-MM-DD'') AS dt_txt, TO_CHAR(ts_col, ''SYYYY-MM-DD HH24:MI:SS.FF6'') AS ts_txt FROM write_fusion_probe WHERE id IN (3001, 3002) ORDER BY id'
+);
+----
+3001	-0001-01-15	-0001-01-15 08:30:45.123456
+3002	-0044-03-15	-0044-03-15 12:00:00.000000
+
+query ITT
+SELECT id::INTEGER, dt_col::VARCHAR, ts_col::VARCHAR
+FROM ora.write_fusion_probe
+WHERE id IN (3001, 3002)
+ORDER BY id;
+----
+3001	0001-01-15 (BC) 00:00:00	0001-01-15 (BC) 08:30:45.123456
+3002	0044-03-15 (BC) 00:00:00	0044-03-15 (BC) 12:00:00
+
+statement error
+INSERT INTO ora.write_fusion_probe (id, dt_col) VALUES (3003, make_date(67560, 1, 1));
+----
+outside Oracle DATE/TIMESTAMP range
+
+statement error
+INSERT INTO ora.write_fusion_probe (id, ts_col) VALUES (3004, make_timestamp(67560, 1, 1, 0, 0, 0));
+----
+outside Oracle DATE/TIMESTAMP range
+
 statement ok
 SET oracle_array_size = 256;
 

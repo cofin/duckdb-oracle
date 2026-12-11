@@ -176,10 +176,13 @@ OracleConnectionHandle::~OracleConnectionHandle() {
 	if (pool && ctx) {
 		if (!unusable && !pool->stale.load(std::memory_order_acquire) && ctx->svchp && ctx->errhp) {
 			if (transaction_dirty || HasSessionTransactionInProgress(*ctx)) {
-				(void)OCITransRollback(ctx->svchp, ctx->errhp, OCI_DEFAULT);
+				const sword rb_status = OCITransRollback(ctx->svchp, ctx->errhp, OCI_DEFAULT);
+				if (rb_status != OCI_SUCCESS && rb_status != OCI_SUCCESS_WITH_INFO) {
+					unusable = true;
+				}
 			}
 			transaction_dirty = false;
-			if (!IsOracleContextHealthy(*ctx, false)) {
+			if (!unusable && !IsOracleContextHealthy(*ctx, false)) {
 				unusable = true;
 			}
 		}

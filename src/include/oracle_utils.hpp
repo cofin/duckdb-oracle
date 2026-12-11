@@ -1,6 +1,7 @@
 #pragma once
 
 #include "duckdb/common/exception.hpp"
+#include "duckdb/common/string_util.hpp"
 #include "duckdb/common/unordered_set.hpp"
 #include "oracle_oci_api.hpp"
 #include <cstdlib>
@@ -111,20 +112,30 @@ inline bool OCIErrorCodeMatches(OCIError *errhp, sb4 expected_errcode) {
 	return rc == OCI_SUCCESS && errcode == expected_errcode;
 }
 
+inline std::string FormatOCIErrorMessage(sword status, OCIError *errhp, const std::string &msg) {
+	if (status == OCI_INVALID_HANDLE || !errhp) {
+		return StringUtil::Format("%s: Invalid OCI handle (status=%d)", msg, static_cast<int>(status));
+	}
+	text errbuf[512] = {0};
+	sb4 errcode = 0;
+	const sword get_rc = OCIErrorGet(reinterpret_cast<dvoid *>(errhp), static_cast<ub4>(1), nullptr, &errcode, errbuf,
+	                                 static_cast<ub4>(sizeof(errbuf)), OCI_HTYPE_ERROR);
+	if (get_rc != OCI_SUCCESS) {
+		return StringUtil::Format("%s: OCI call failed with status %d (OCIErrorGet returned %d)", msg,
+		                          static_cast<int>(status), static_cast<int>(get_rc));
+	}
+	return StringUtil::Format("%s: %s (Error code: %d)", msg, std::string(reinterpret_cast<char *>(errbuf)), errcode);
+}
+
 inline void CheckOCIError(sword status, OCIError *errhp, const std::string &msg) {
 	if (status != OCI_SUCCESS && status != OCI_SUCCESS_WITH_INFO) {
-		if (status == OCI_INVALID_HANDLE || !errhp) {
-			throw IOException("%s: Invalid OCI handle (status=%d)", msg, static_cast<int>(status));
-		}
-		text errbuf[512] = {0};
-		sb4 errcode = 0;
-		sword get_rc = OCIErrorGet(reinterpret_cast<dvoid *>(errhp), (ub4)1, nullptr, &errcode, errbuf,
-		                           (ub4)sizeof(errbuf), OCI_HTYPE_ERROR);
-		if (get_rc != OCI_SUCCESS) {
-			throw IOException("%s: OCI call failed with status %d (OCIErrorGet returned %d)", msg,
-			                  static_cast<int>(status), static_cast<int>(get_rc));
-		}
-		throw IOException("%s: %s (Error code: %d)", msg, std::string(reinterpret_cast<char *>(errbuf)), errcode);
+		throw IOException("%s", FormatOCIErrorMessage(status, errhp, msg));
+	}
+}
+
+inline void CheckOCIAllocStatus(sword status, const std::string &msg) {
+	if (status != OCI_SUCCESS && status != OCI_SUCCESS_WITH_INFO) {
+		throw IOException("%s (OCI status=%d)", msg, static_cast<int>(status));
 	}
 }
 
@@ -155,8 +166,8 @@ inline OCIStmtPtr PrepareOCIStatement(OCISvcCtx *svchp, OCIError *errhp, const s
 class OCIDateTimeArray {
 public:
 	OCIDateTimeArray() = default;
-	OCIDateTimeArray(OCIEnv *envhp, OCIError *errhp, ub4 descriptor_type, idx_t count) {
-		Allocate(envhp, errhp, descriptor_type, count);
+	OCIDateTimeArray(OCIEnv *envhp, ub4 descriptor_type, idx_t count) {
+		Allocate(envhp, descriptor_type, count);
 	}
 	OCIDateTimeArray(const OCIDateTimeArray &) = delete;
 	OCIDateTimeArray &operator=(const OCIDateTimeArray &) = delete;
@@ -179,7 +190,7 @@ public:
 		Reset();
 	}
 
-	void Allocate(OCIEnv *envhp, OCIError *errhp, ub4 descriptor_type, idx_t count) {
+	void Allocate(OCIEnv *envhp, ub4 descriptor_type, idx_t count) {
 		Reset();
 		if (count == 0) {
 			return;
@@ -194,7 +205,7 @@ public:
 		if (status != OCI_SUCCESS && status != OCI_SUCCESS_WITH_INFO) {
 			descriptors.clear();
 			dtype = 0;
-			CheckOCIError(status, errhp, "Failed to allocate OCI datetime descriptor array");
+			CheckOCIAllocStatus(status, "Failed to allocate OCI datetime descriptor array");
 		}
 	}
 	void Reset() noexcept {
@@ -224,6 +235,40 @@ private:
 	std::vector<OCIDateTime *> descriptors;
 	ub4 dtype = 0;
 };
+
+inline bool OracleYearToDuckDBYear(int32_t oracle_year, int32_t &duck_year) noexcept {
+	if (oracle_year == 0 || oracle_year < -4712 || oracle_year > 9999) {
+		return false;
+	}
+	duck_year = oracle_year < 0 ? (oracle_year + 1) : oracle_year;
+	return true;
+}
+
+inline bool DuckDBYearToOracleYear(int32_t duck_year, sb2 &oracle_year) noexcept {
+	const int64_t mapped = duck_year <= 0 ? (static_cast<int64_t>(duck_year) - 1) : static_cast<int64_t>(duck_year);
+	if (mapped < -4712 || mapped > 9999 || mapped == 0) {
+		return false;
+	}
+	oracle_year = static_cast<sb2>(mapped);
+	return true;
+}
+
+inline bool IsUppercaseOracleIdentifier(const string &ident) {
+	return !ident.empty() && StringUtil::Upper(ident) == ident;
+}
+
+inline string BuildOracleIdentifierPredicate(const string &column, const string &value, bool is_upper,
+                                             vector<string> &bind_values) {
+	if (is_upper) {
+		bind_values.push_back(value);
+		return column + " = :" + std::to_string(bind_values.size());
+	}
+	bind_values.push_back(value);
+	auto p1 = std::to_string(bind_values.size());
+	bind_values.push_back(value);
+	auto p2 = std::to_string(bind_values.size());
+	return "(" + column + " = :" + p1 + " OR " + column + " = UPPER(:" + p2 + "))";
+}
 
 inline bool HasDuplicateColumnNames(const vector<string> &names) {
 	if (names.size() < 2) {
